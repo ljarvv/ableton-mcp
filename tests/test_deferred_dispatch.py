@@ -105,6 +105,26 @@ def test_existing_locator_is_not_toggled(rs):
     assert inst._song.toggles == [] and cue.name == 'Renamed'
 
 
+def test_read_only_live9_locator_keeps_host_label_and_never_toggles_existing(rs):
+    class ReadOnlyCue:
+        time = 16.0
+
+        @property
+        def name(self):
+            return "1"
+
+    inst = make_instance(rs)
+    inst._song = Song()
+    inst._song.set_or_delete_cue = lambda: inst._song.cue_points.append(ReadOnlyCue())
+    op = inst._create_locator("Verse", 16)
+    assert op.poll() is rs._WAIT_FOR_TICK
+    result = op.poll()
+    op.close()
+    assert result["created"] and result["name"] == "1" and "read-only" in result["warning"]
+    assert not inst._create_locator("Again", 16)["created"]
+    assert len(inst._song.cue_points) == 1
+
+
 def test_load_requires_observed_change_and_restores_selection(rs):
     class Device: pass
     old = Device(); old.name = 'A'; old.parameters = []

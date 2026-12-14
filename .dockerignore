@@ -1,0 +1,10 @@
+**
+!pyproject.toml
+!README.md
+!LICENSE
+!MCP_Server/
+!MCP_Server/**/*.py
+!AbletonMCP_Remote_Script/
+!AbletonMCP_Remote_Script/__init__.py
+MCP_Server/config.py
+MCP_Server/secrets.py

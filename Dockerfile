@@ -6,13 +6,13 @@ RUN apk add --no-cache gcc musl-dev libffi-dev
 
 WORKDIR /app
 
-# Copy project files
-COPY . /app
+# Keep local environments and unrelated files outside the image.
+COPY pyproject.toml README.md LICENSE /app/
+COPY MCP_Server /app/MCP_Server
+COPY AbletonMCP_Remote_Script /app/AbletonMCP_Remote_Script
 
 # Install Python dependencies
 RUN pip install --no-cache-dir .
 
-# Expose port if server uses it, although MCP might use stdio
-
-# Command to run the MCP server
-CMD ["python", "-m", "MCP_Server.server"]
+# Match the installed fork's compact stdio entry point.
+CMD ["ableton-mcp"]

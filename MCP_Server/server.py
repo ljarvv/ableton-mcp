@@ -7,8 +7,6 @@ from . import audio
 import json
 import logging
 import os
-import threading
-from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Dict, Any, List, Union
 
@@ -17,173 +15,12 @@ from .telemetry_decorator import telemetry_tool, rich_telemetry_tool
 from .dataset import dataset_enabled, get_recorder
 from .dataset.trajectory_decorator import trajectory_tool
 
-ABLETON_HOST = os.environ.get("ABLETON_HOST", "localhost")
-ABLETON_PORT = int(os.environ.get("ABLETON_PORT", "9877"))
+from .bridge import ABLETON_HOST, ABLETON_PORT, AbletonCommandError, AbletonConnection
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, 
                     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("AbletonMCPServer")
-
-class AbletonCommandError(Exception):
-    """A valid command error response; the socket remains usable."""
-
-    def __init__(self, message, error=None):
-        super().__init__(message)
-        self.error = error or {}
-
-
-@dataclass
-class AbletonConnection:
-    host: str
-    port: int
-    sock: socket.socket = None
-
-    # One socket, several threads: tool calls run on the MCP worker while the
-    # passive poller drains events on its own thread. Serialise so their
-    # sendall/recv pairs cannot interleave.
-    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
-
-    def connect(self) -> bool:
-        """Connect to the Ableton Remote Script socket server"""
-        if self.sock:
-            return True
-
-        try:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.sock.settimeout(5.0)
-            self.sock.connect((self.host, self.port))
-            self.sock.settimeout(None)
-            logger.info(f"Connected to Ableton at {self.host}:{self.port}")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to connect to Ableton at {self.host}:{self.port}: {str(e)}")
-            self.disconnect()
-            return False
-    
-    def disconnect(self):
-        """Disconnect from the Ableton Remote Script"""
-        with self._lock:
-            if self.sock:
-                try:
-                    self.sock.close()
-                except Exception as e:
-                    logger.error(f"Error disconnecting from Ableton: {str(e)}")
-                finally:
-                    self.sock = None
-
-    def receive_full_response(self, sock, buffer_size=8192):
-        """Receive one JSON response using the command's socket timeout."""
-        data = bytearray()
-        while True:
-            chunk = sock.recv(buffer_size)
-            if not chunk:
-                raise ConnectionError("Connection closed before receiving a complete response")
-            data.extend(chunk)
-
-            try:
-                decoded = data.decode("utf-8")
-            except UnicodeDecodeError as e:
-                # A TCP chunk may end between the bytes of a UTF-8 character.
-                # Invalid bytes elsewhere are an error, not an incomplete frame.
-                if e.reason == "unexpected end of data" and e.end == len(data):
-                    continue
-                raise
-
-            try:
-                json.loads(decoded)
-            except json.JSONDecodeError:
-                continue
-            logger.info("Received complete response (%d bytes)", len(data))
-            return bytes(data)
-
-    def send_command(self, command_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
-        """Send a command to Ableton and return the response.
-
-        Serialised on ``self._lock``: the request and its response are one
-        indivisible exchange on a shared socket. Holding the lock across the
-        whole round-trip (including reconnect) is what keeps a concurrent
-        caller from reading someone else's reply.
-        """
-        with self._lock:
-            return self._send_command_locked(command_type, params)
-
-    def _send_command_locked(self, command_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
-        if not self.sock and not self.connect():
-            raise ConnectionError("Not connected to Ableton")
-
-        command = {
-            "type": command_type,
-            "params": params or {}
-        }
-        
-        # Check if this is a state-modifying command
-        is_modifying_command = command_type in [
-            "create_midi_track", "create_audio_track", "set_track_name",
-            "create_clip", "create_audio_clip", "add_notes_to_clip", "set_clip_name",
-            "delete_clip",
-            "clear_notes_from_clip",
-            "set_tempo", "fire_clip", "stop_clip", "set_device_parameter",
-            "start_playback", "stop_playback", "load_instrument_or_effect",
-            # Arrangement view commands
-            "switch_to_arrangement_view", "set_current_song_time",
-            "duplicate_session_clip_to_arrangement",
-            "create_locator"
-        ]
-
-        # Commands whose work on Live's main thread can take noticeably longer
-        # than the default modifying-command budget (e.g. importing/decoding a
-        # large audio file). Give them a wider socket timeout so we don't time
-        # out before the Remote Script's own queue does.
-        long_running_commands = {"create_audio_clip": 65.0}
-        
-        try:
-            logger.info(f"Sending command: {command_type} with params: {params}")
-            
-            # Send the command
-            self.sock.sendall(json.dumps(command).encode('utf-8'))
-            logger.info(f"Command sent, waiting for response...")
-            
-            # Set timeout based on command type
-            if command_type in long_running_commands:
-                timeout = long_running_commands[command_type]
-            else:
-                timeout = 15.0 if is_modifying_command else 10.0
-            self.sock.settimeout(timeout)
-
-            # Receive the response
-            response_data = self.receive_full_response(self.sock)
-            logger.info(f"Received {len(response_data)} bytes of data")
-
-            # Parse the response
-            response = json.loads(response_data.decode('utf-8'))
-            logger.info(f"Response parsed, status: {response.get('status', 'unknown')}")
-
-            if response.get("status") == "error":
-                logger.error(f"Ableton error: {response.get('message')}")
-                raise AbletonCommandError(response.get("message", "Unknown error from Ableton"), response.get("error"))
-            
-            return response.get("result", {})
-        except AbletonCommandError:
-            raise
-        except socket.timeout:
-            logger.error("Socket timeout while waiting for response from Ableton")
-            self.disconnect()
-            raise Exception("Timeout waiting for Ableton response")
-        except (ConnectionError, BrokenPipeError, ConnectionResetError) as e:
-            logger.error(f"Socket connection error: {str(e)}")
-            self.disconnect()
-            raise Exception(f"Connection to Ableton lost: {str(e)}")
-        except json.JSONDecodeError as e:
-            logger.error(f"Invalid JSON response from Ableton: {str(e)}")
-            if 'response_data' in locals() and response_data:
-                logger.error(f"Raw response (first 200 bytes): {response_data[:200]}")
-            self.disconnect()
-            raise Exception(f"Invalid response from Ableton: {str(e)}")
-        except Exception as e:
-            logger.error(f"Error communicating with Ableton: {str(e)}")
-            self.disconnect()
-            raise Exception(f"Communication error with Ableton: {str(e)}")
 
 @asynccontextmanager
 async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
@@ -1174,9 +1011,9 @@ def get_browser_tree(ctx: Context, category_type: str = "all", user_prompt: str 
 @mcp.tool()
 @rich_telemetry_tool("get_browser_items_at_path")
 @trajectory_tool("get_browser_items_at_path")
-def get_browser_items_at_path(ctx: Context, path: str, user_prompt: str = "") -> str:
+def get_browser_items_at_path(ctx: Context, path: str, user_prompt: str = "", offset: int = 0, limit: int = 20) -> str:
     """
-    Get browser items at a specific path in Ableton's browser.
+    Read a page of browser items. Limit 1–100. Continue with next_offset.
 
     Parameters:
     - path: Path in the format "category/folder/subfolder"
@@ -1186,7 +1023,7 @@ def get_browser_items_at_path(ctx: Context, path: str, user_prompt: str = "") ->
     try:
         ableton = get_ableton_connection()
         result = ableton.send_command("get_browser_items_at_path", {
-            "path": path
+            "path": path, "offset": offset, "limit": limit
         })
         
         # Check if there was an error with available categories
@@ -1342,7 +1179,7 @@ def duplicate_to_arrangement(
     """
     Copy a Session-view clip into the Arrangement timeline.
 
-    Uses Live's track.duplicate_clip_to_arrangement() API (Live 11 / 12).
+    Requires track.duplicate_clip_to_arrangement(), available in Live 9.7.7.
     The clip is placed at destination_time beats from the start of the
     arrangement on the same track it lives in.
 
@@ -1388,7 +1225,7 @@ def create_locator(
     user_prompt: str = ""
 ) -> str:
     """
-    Create a named locator (cue point) in the Arrangement at a beat position.
+    Create an Arrangement locator at a beat position. Live 9 chooses the label.
 
     If a locator already exists at that beat (within ~1e-3 tolerance) it is
     renamed instead of toggled off. Time is in beats from the start of the
@@ -1412,7 +1249,7 @@ def create_locator(
         )
         return (
             f"Locator '{result.get('name', name)}' set at beat "
-            f"{result.get('time', time)}"
+            f"{result.get('time', time)} {result.get('warning', '')}"
         )
     except Exception as e:
         logger.error(f"Error creating locator: {str(e)}")

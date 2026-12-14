@@ -79,3 +79,10 @@ local_tests/
 
 #Agents file
 /AGENTS.md
+
+# Local Live 9 runtime and machine-specific MCP launch configuration
+.live9/
+/.tools/
+/ableton9.mcp.json
+/ableton9.codex.toml
+/.codex/config.toml

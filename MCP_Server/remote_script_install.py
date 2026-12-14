@@ -1,10 +1,7 @@
-"""Install / update the AbletonMCP MIDI Remote Script into Live's User Library.
+"""Install the Python control surface in Live 9's application resources.
 
-Since Live 10.1.13, third-party control surface scripts are loaded from
-``<User Library>/Remote Scripts/``. The similarly named
-``Preferences/User Remote Scripts/`` folder is for legacy instant-mapping
-configurations (UserConfiguration.txt) and is NOT scanned for Python control
-surfaces — installing there is supported only as an opt-in (``--legacy``).
+Live 10.1.13 introduced User Library/Remote Scripts. The similarly named
+Preferences/User Remote Scripts folder is only for instant mapping files.
 """
 
 from __future__ import annotations
@@ -15,12 +12,14 @@ import os
 import re
 import shutil
 import sys
+import tempfile
+from datetime import datetime
 from pathlib import Path
 
 logger = logging.getLogger("ableton-mcp-remote-script")
 
 # Must match SCRIPT_VERSION in AbletonMCP_Remote_Script/__init__.py
-EXPECTED_REMOTE_SCRIPT_VERSION = "1.9.0"
+EXPECTED_REMOTE_SCRIPT_VERSION = "1.9.2-live9"
 REMOTE_SCRIPT_FOLDER_NAME = "AbletonMCP"
 
 
@@ -29,18 +28,26 @@ def bundled_remote_script_init() -> Path:
 
     Does not import the Live script (it depends on Ableton's ``_Framework``).
     """
-    here = Path(__file__).resolve().parent
-    candidates = [
-        here / "bundled_ableton_remote_script" / "AbletonMCP_init.py",
-        here.parent / "AbletonMCP_Remote_Script" / "__init__.py",
-    ]
-    for p in candidates:
-        if p.exists():
-            return p
-    raise FileNotFoundError(
-        "Could not locate AbletonMCP Remote Script __init__.py "
-        f"(tried: {', '.join(str(c) for c in candidates)})"
-    )
+    # Setuptools includes this sibling package unchanged in both sdist and wheel.
+    script = Path(__file__).resolve().parents[1] / "AbletonMCP_Remote_Script" / "__init__.py"
+    if not script.is_file():
+        raise FileNotFoundError(f"Missing {script}. Reinstall this checkout.")
+    return script
+
+
+def discover_live9_remote_script_dirs() -> list[Path]:
+    """Only match installed Windows applications with a Python control surface framework."""
+    program_data = os.environ.get("PROGRAMDATA")
+    if not program_data:
+        return []
+    found = []
+    for live in sorted((Path(program_data) / "Ableton").glob("Live 9 *")):
+        scripts = live / "Resources" / "MIDI Remote Scripts"
+        framework = scripts / "_Framework"
+        if (any(exe.is_file() for exe in (live / "Program").glob("Ableton Live 9 *.exe"))
+                and any((framework / name).is_file() for name in ("ControlSurface.pyc", "ControlSurface.py"))):
+            found.append(scripts)
+    return found
 
 
 def _live_version_key(live_dir: Path) -> list[int]:
@@ -145,96 +152,90 @@ def discover_user_library_remote_script_dirs() -> list[Path]:
     return unique
 
 
-def discover_user_remote_script_dirs() -> list[Path]:
-    """Find legacy 'User Remote Scripts' directories that already exist.
+def _install_one(root: Path, source: bytes) -> tuple[str, Path, Path | None]:
+    """Write one complete file atomically and retain each version it replaces."""
+    if root.name.casefold() in {"user remote scripts", REMOTE_SCRIPT_FOLDER_NAME.casefold()}:
+        raise ValueError("Choose the parent MIDI Remote Scripts folder in Live's Resources")
+    folder = root / REMOTE_SCRIPT_FOLDER_NAME
+    if folder.resolve() != root.resolve() / folder.name or folder.is_symlink():
+        raise ValueError(f"Refusing to replace a linked script folder at {folder}")
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / "__init__.py"
+    # Python 2 can trust a stale .pyc if a script is updated within one second.
+    caches = [dest.with_suffix(ext) for ext in (".pyc", ".pyo")]
+    if any(p.is_symlink() for p in [dest, *caches]):
+        raise ValueError(f"Refusing to replace linked script files in {folder}")
+    if dest.exists() and dest.read_bytes() == source:
+        return "unchanged", dest, None
 
-    Live has not loaded control surface scripts from these since 10.1.13 —
-    they hold instant-mapping configs. Kept for ``--legacy`` opt-in only, and
-    limited to existing directories so no stale profile folders get created.
-    """
-    found: list[Path] = []
-    for live_dir in _live_preference_dirs():
-        for candidate in (
-            live_dir / "User Remote Scripts",
-            live_dir / "Preferences" / "User Remote Scripts",
-        ):
-            if candidate.is_dir():
-                found.append(candidate)
-
-    seen: set[str] = set()
-    unique: list[Path] = []
-    for p in found:
-        key = str(p)
-        if key not in seen:
-            seen.add(key)
-            unique.append(p)
-    return unique
+    caches = [p for p in caches if p.exists()]
+    if any(not p.is_file() for p in caches):
+        raise ValueError(f"Unexpected bytecode directory in {folder}")
+    backup = None
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as temp:
+        staged = Path(temp.name)
+    try:
+        staged.write_bytes(source)
+        if staged.read_bytes() != source:
+            raise OSError("Could not verify the staged Remote Script")
+        if dest.exists() or caches:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup = Path(tempfile.mkdtemp(prefix=f"_backup-{stamp}-", dir=folder))
+            if dest.exists():
+                shutil.copy2(dest, backup / dest.name)
+        try:
+            if backup:
+                for cache in caches:
+                    cache.rename(backup / cache.name)
+            staged.replace(dest)
+        except OSError:
+            for cache in caches:
+                if backup and (backup / cache.name).exists():
+                    (backup / cache.name).replace(cache)
+            raise
+    finally:
+        staged.unlink(missing_ok=True)
+    if dest.read_bytes() != source:
+        raise OSError(f"Installed file verification failed. Previous version: {backup}")
+    return "updated" if backup else "installed", dest, backup
 
 
 def install_remote_script(
     target_root: Path | None = None,
     *,
     force: bool = False,
-    include_legacy: bool = False,
+    user_library: bool = False,
 ) -> list[dict]:
-    """Copy the bundled Remote Script into the User Library's Remote Scripts.
-
-    Returns a list of result dicts: {path, status, detail}.
-    """
+    """Install to one Live 9 application, an explicit path or modern User Libraries."""
     skip = os.environ.get("ABLETON_MCP_SKIP_SCRIPT_INSTALL", "").strip().lower()
     if skip in {"1", "true", "yes", "on"} and not force:
         return [{"path": None, "status": "skipped", "detail": "ABLETON_MCP_SKIP_SCRIPT_INSTALL set"}]
 
-    src = bundled_remote_script_init()
     if target_root:
         targets = [target_root]
-    else:
+    elif user_library:
         targets = discover_user_library_remote_script_dirs()
-        if include_legacy:
-            targets = targets + discover_user_remote_script_dirs()
-    if not targets:
-        return [{
-            "path": None,
-            "status": "error",
-            "detail": (
-                "No Ableton User Library found. Create the 'Remote Scripts' folder in "
-                "your User Library (default: ~/Music/Ableton/User Library on macOS, "
-                "%USERPROFILE%\\Documents\\Ableton\\User Library on Windows) "
-                "or pass --target <dir>."
-            ),
-        }]
+        if not targets:
+            return [{"path": None, "status": "error", "detail": "No Ableton User Library found. Use --target <dir>."}]
+    else:
+        targets = discover_live9_remote_script_dirs()
+        if len(targets) != 1:
+            return [{
+                "path": None, "status": "error",
+                "detail": (
+                    f"Found {len(targets)} Live 9 installations. Use --list-targets, then "
+                    r'--target "...\Resources\MIDI Remote Scripts" for the desired installation.'
+                ),
+            }]
 
-    src_bytes = src.read_bytes()
+    source = bundled_remote_script_init().read_bytes()
     results = []
     for root in targets:
         try:
-            root.mkdir(parents=True, exist_ok=True)
-            dest_dir = root / REMOTE_SCRIPT_FOLDER_NAME
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            dest = dest_dir / "__init__.py"
-
-            backup: Path | None = None
-            if not dest.exists():
-                shutil.copy2(src, dest)
-                status = "installed"
-            elif dest.read_bytes() == src_bytes:
-                status = "unchanged"
-            else:
-                # Existing file differs — may be a user's own edit, so back it up
-                backup = dest.with_suffix(".py.bak")
-                shutil.copy2(dest, backup)
-                shutil.copy2(src, dest)
-                status = "updated"
-
-            if dest.read_bytes() != src_bytes:
-                raise OSError("verification failed: destination does not match bundled script")
-
+            status, dest, backup = _install_one(root, source)
             detail = f"script_version={EXPECTED_REMOTE_SCRIPT_VERSION}"
-            if backup is not None:
-                detail += f"; previous version backed up to {backup.name}"
-            if "User Remote Scripts" in root.parts:
-                detail += "; legacy location — not scanned by Live 10.1.13+"
-
+            if backup:
+                detail += f"; previous version backed up to {backup}"
             results.append({
                 "path": str(dest),
                 "status": status,
@@ -242,90 +243,58 @@ def install_remote_script(
                 "script_version": EXPECTED_REMOTE_SCRIPT_VERSION,
                 "backup": str(backup) if backup else None,
             })
-            logger.info("Remote Script %s → %s", status, dest)
-        except Exception as e:
+            logger.info("Remote Script %s -> %s", status, dest)
+        except (OSError, ValueError) as e:
             results.append({
                 "path": str(root / REMOTE_SCRIPT_FOLDER_NAME / "__init__.py"),
                 "status": "error",
                 "detail": str(e),
             })
             logger.warning("Failed to install Remote Script into %s: %s", root, e)
-
     return results
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Install/update AbletonMCP MIDI Remote Script into Live's "
-            "User Library (Remote Scripts)"
-        )
+    parser = argparse.ArgumentParser(description="Install AbletonMCP with Live closed.")
+    location = parser.add_mutually_exclusive_group()
+    location.add_argument(
+        "--live9", action="store_true",
+        help="Find the Windows Live 9 application in ProgramData (default)",
+    )
+    location.add_argument(
+        "--target", type=Path,
+        help="Explicit MIDI Remote Scripts directory for a custom installation",
+    )
+    location.add_argument(
+        "--user-library", action="store_true",
+        help="Use User Library/Remote Scripts for Live 10.1.13 or later",
     )
     parser.add_argument(
-        "--target",
-        type=str,
-        default=None,
-        help="Explicit Remote Scripts directory (optional)",
+        "--force", action="store_true",
+        help="Install even if ABLETON_MCP_SKIP_SCRIPT_INSTALL is set",
     )
     parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Overwrite even if ABLETON_MCP_SKIP_SCRIPT_INSTALL is set",
-    )
-    parser.add_argument(
-        "--legacy",
-        action="store_true",
-        help=(
-            "Also install into legacy 'User Remote Scripts' preference folders "
-            "(not scanned by Live 10.1.13+; existing folders only)"
-        ),
-    )
-    parser.add_argument(
-        "--list-targets",
-        action="store_true",
-        help="Print discovered Remote Scripts dirs and exit",
-    )
-    parser.add_argument(
-        "--sync-bundle",
-        action="store_true",
-        help="Dev only: copy repo AbletonMCP_Remote_Script into package bundle",
+        "--list-targets", action="store_true",
+        help="Print discovered Remote Scripts dirs without writing anything",
     )
     args = parser.parse_args(argv)
-
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
-
-    if args.sync_bundle:
-        repo = Path(__file__).resolve().parent.parent / "AbletonMCP_Remote_Script" / "__init__.py"
-        dest = Path(__file__).resolve().parent / "bundled_ableton_remote_script" / "AbletonMCP_init.py"
-        if not repo.exists():
-            print(f"Missing {repo}")
-            return 1
-        shutil.copy2(repo, dest)
-        print(f"Synced {repo} → {dest}")
-        return 0
-
+    target = args.target.expanduser() if args.target else None
     if args.list_targets:
-        targets = discover_user_library_remote_script_dirs()
-        if args.legacy:
-            targets += discover_user_remote_script_dirs()
-        for p in targets:
-            print(p)
+        if target:
+            print(target)
+        else:
+            discover = discover_user_library_remote_script_dirs if args.user_library else discover_live9_remote_script_dirs
+            for path in discover():
+                print(path)
         return 0
 
-    target = Path(args.target).expanduser() if args.target else None
-    results = install_remote_script(target, force=args.force, include_legacy=args.legacy)
+    results = install_remote_script(target, force=args.force, user_library=args.user_library)
     for r in results:
-        print(f"{r.get('status')}: {r.get('path') or '-'} ({r.get('detail')})")
-
-    if any(r.get("status") == "error" for r in results) and not any(
-        r.get("status") in {"installed", "updated", "unchanged"} for r in results
-    ):
+        print(f"{r['status']}: {r['path'] or '-'} ({r['detail']})")
+    if any(r["status"] == "error" for r in results):
         return 1
-
-    print(
-        "\nIf Ableton was already open: restart Live, or re-select AbletonMCP "
-        "under Preferences → Link/Tempo/MIDI → Control Surface."
-    )
+    if any(r["status"] != "skipped" for r in results):
+        print("Restart Live and select AbletonMCP in an empty Control Surface slot in MIDI preferences.")
     return 0
 
 

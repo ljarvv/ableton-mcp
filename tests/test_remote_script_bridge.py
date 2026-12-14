@@ -30,10 +30,11 @@ from pathlib import Path
 
 import pytest
 
+from MCP_Server.remote_script_install import bundled_remote_script_init
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REPO_SCRIPT = REPO_ROOT / "AbletonMCP_Remote_Script" / "__init__.py"
-BUNDLED_SCRIPT = (REPO_ROOT / "MCP_Server" / "bundled_ableton_remote_script"
-                  / "AbletonMCP_init.py")
+BUNDLED_SCRIPT = bundled_remote_script_init()
 
 
 def _load_script_module(fresh=False):
@@ -103,9 +104,8 @@ def test_bind_host_is_overridable_for_remote_setups(monkeypatch):
     assert _load_script_module(fresh=True).HOST == "0.0.0.0"
 
 
-def test_repo_and_bundled_copies_are_identical():
-    """The installer ships the bundled copy; drift would install stale code."""
-    assert REPO_SCRIPT.read_bytes() == BUNDLED_SCRIPT.read_bytes()
+def test_installer_and_tests_use_the_canonical_script():
+    assert REPO_SCRIPT.samefile(BUNDLED_SCRIPT)
 
 
 # ------------------------------------------------------------------ framing
@@ -660,7 +660,7 @@ def test_session_metadata_and_missing_properties(script_module):
     inst = make_instance(script_module)
     inst._song = meter_song(meter_track())
     result = inst._get_session_info()
-    assert (result["root_note"], result["scale_name"], result["name"]) == (None, None, "Untitled")
+    assert (result["root_note"], result["scale_name"], result["name"]) == (None, None, None)
     inst._song.root_note = 2
     inst._song.scale_name = "Minor"
     inst._song.name = "Disposable"

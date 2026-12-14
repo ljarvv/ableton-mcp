@@ -11,6 +11,6 @@ startCommand:
     |-
     (config) => ({
       command: 'python',
-      args: ['-m', 'MCP_Server.server']
+      args: ['-m', 'MCP_Server.live9']
     })
   exampleConfig: {}

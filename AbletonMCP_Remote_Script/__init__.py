@@ -1,8 +1,9 @@
-# AbletonMCP/init.py
+# -*- coding: utf-8 -*-
 from __future__ import absolute_import, print_function, unicode_literals
 
 from _Framework.ControlSurface import ControlSurface
 import os
+import sys
 import uuid
 import re
 import math
@@ -13,7 +14,27 @@ import threading
 import time
 import traceback
 
-# Change queue import for Python 2
+# Live 9 decodes JSON strings as unicode, including the command name.
+try:
+    text_type = unicode
+    string_types = (basestring,)
+except NameError:
+    text_type = str
+    string_types = (str,)
+
+
+def _fullmatch(pattern, text, flags=0):
+    return re.match("(?:" + pattern + r")\Z", text, flags)
+
+
+def error_text(error):
+    try:
+        return text_type(error)
+    except UnicodeError:
+        return repr(error).decode("utf-8", "replace") if sys.version_info[0] == 2 else repr(error)
+
+
+
 try:
     import Queue as queue  # Python 2
 except ImportError:
@@ -40,7 +61,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.9.0"
+SCRIPT_VERSION = "1.9.2-live9"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -93,12 +114,14 @@ INTEGRATION_COMMANDS = {
     "set_song_settings": ("_cmd_set_song_settings", True),
     "jump_to_cue": ("_cmd_jump_to_cue", True),
     "stop_all_clips": ("_cmd_stop_all_clips", True),
+    "back_to_arrangement": ("_cmd_back_to_arrangement", True),
 
     "get_tracks_overview": ("_cmd_get_tracks_overview", False),
     "check_arrangement_sync": ("_cmd_check_arrangement_sync", False),
     "search_browser": ("_cmd_search_browser", False),
     "get_notes": ("_cmd_get_notes", False),
     "modify_notes": ("_cmd_modify_notes", True),
+    "get_parameter_page": ("_cmd_get_parameter_page", False),
     "get_device_chain": ("_cmd_get_device_chain", False),
     "set_device_parameter_value": ("_cmd_set_device_parameter_value", True),
     "get_rack": ("_cmd_get_rack", False),
@@ -210,8 +233,8 @@ def apply_changes(changes):
                 if not values_equal(getattr(owner, attr), old):
                     raise ValueError("restore readback mismatch")
             except Exception as restore_error:
-                failures.append({"field": attr, "message": str(restore_error)})
-        raise CommandFailure("mutation_failed", str(error), {
+                failures.append({"field": attr, "message": error_text(restore_error)})
+        raise CommandFailure("mutation_failed", error_text(error), {
             "rollback_complete": not failures, "rollback_failures": failures,
             "attempted_fields": len(attempted)})
     return {"changed_fields": len(snapshots), "verified": True}
@@ -221,7 +244,7 @@ def apply_changes(changes):
 SAFETY_CATEGORIES = ("delete", "playback", "mixer", "routing", "structure", "edit", "undo")
 SAFETY_COMMANDS = {
     "delete": set(("delete_track", "delete_clip", "clear_notes_from_clip", "delete_device", "delete_scene", "remove_notes", "delete_arrangement_clip", "clear_drum_pad")),
-    "playback": set(("start_playback", "stop_playback", "fire_clip", "stop_clip", "fire_scene", "stop_all_clips", "jump_to_cue")),
+    "playback": set(("start_playback", "stop_playback", "fire_clip", "stop_clip", "fire_scene", "stop_all_clips", "jump_to_cue", "back_to_arrangement")),
     "mixer": set(("set_track_mixer", "set_rack_chain")),
     "routing": set(("set_track_routing", "set_track_monitoring", "set_device_routing")),
     "structure": set(("create_midi_track", "create_audio_track", "create_clip", "create_audio_clip", "duplicate_track", "create_return_track", "create_scene", "duplicate_scene", "move_device", "load_browser_item", "load_instrument_or_effect", "map_rack_magnitude", "duplicate_session_clip_to_arrangement", "insert_device", "insert_rack_chain", "copy_drum_pad")),
@@ -253,7 +276,7 @@ def validate_safety_config(raw):
     for key in ("deny_commands", "allow_commands"):
         if key in raw:
             value = raw[key]
-            if not isinstance(value, list) or any(not isinstance(c, str) or c not in SCRIPT_CAPABILITIES for c in value):
+            if not isinstance(value, list) or any(not isinstance(c, string_types) or c not in SCRIPT_CAPABILITIES for c in value):
                 raise ValueError(key + " must be a list of known command names")
             cfg[key] = list(value)
     return cfg
@@ -473,6 +496,23 @@ def extended_fields_in(notes):
     return sorted(present)
 
 
+LEGACY_NOTE_FIELDS = ("pitch", "start_time", "duration", "velocity", "mute")
+
+
+def _legacy_note_tuple(spec):
+    velocity = spec["velocity"]
+    if velocity != int(velocity):
+        raise ValueError("This Live version requires a whole-number MIDI velocity (0..127)")
+    return (spec["pitch"], spec["start_time"], spec["duration"], int(velocity), spec["mute"])
+
+
+def _note_window(clip):
+    # A non-zero loop start means clip.length alone can miss the last notes.
+    start = min(0.0, float(getattr(clip, "start_marker", 0)), float(getattr(clip, "loop_start", 0)))
+    end = max(float(clip.length), float(getattr(clip, "end_marker", 0)), float(getattr(clip, "loop_end", 0)))
+    return start, end - start
+
+
 def step_sequencer_error(midi_clip_type):
     kind = ("a Step Sequencer clip" if midi_clip_type == 1
             else "not a standard MIDI clip")
@@ -498,7 +538,6 @@ class AbletonMCP(ControlSurface):
         
         # Socket server for communication
         self.server = None
-        self.client_threads = []
         self.server_thread = None
         self.running = False
         
@@ -518,17 +557,19 @@ class AbletonMCP(ControlSurface):
         # Start the socket server
         self.start_server()
 
-        # Register LOM listeners for passive capture (after song is ready)
-        try:
-            self._setup_passive_listeners()
-        except Exception as e:
-            self.log_message("Passive listener setup failed: " + str(e))
-            self.log_message(traceback.format_exc())
+        # The local profile does not collect or poll for human edits.
+        self._passive_enabled = False
+        if os.environ.get("ABLETON_MCP_PASSIVE_LISTENERS") == "1":
+            try:
+                self._setup_passive_listeners()
+                self._passive_enabled = True
+            except Exception as e:
+                self.log_message("Passive listener setup failed: " + error_text(e))
         
         self.log_message("AbletonMCP initialized")
         
-        # Show a message in Ableton
-        self.show_message("AbletonMCP: Listening for commands on port " + str(DEFAULT_PORT))
+        if self.running:
+            self.show_message("AbletonMCP: Listening for commands on port " + text_type(DEFAULT_PORT))
     
     def disconnect(self):
         """Called when Ableton closes or the control surface is removed"""
@@ -539,7 +580,7 @@ class AbletonMCP(ControlSurface):
         try:
             self._teardown_passive_listeners()
         except Exception as e:
-            self.log_message("Passive listener teardown error: " + str(e))
+            self.log_message("Passive listener teardown error: " + error_text(e))
         
         # Stop the server
         if self.server:
@@ -548,157 +589,127 @@ class AbletonMCP(ControlSurface):
             except:
                 pass
         
-        # Wait for the server thread to exit
-        if self.server_thread and self.server_thread.is_alive():
-            self.server_thread.join(1.0)
-            
-        # Clean up any client threads
-        for client_thread in self.client_threads[:]:
-            if client_thread.is_alive():
-                # We don't join them as they might be stuck
-                self.log_message("Client thread still alive during disconnect")
-        
+        # Daemon workers wake on socket shutdown. Never join on the Live thread.
         ControlSurface.disconnect(self)
-        self.log_message("AbletonMCP disconnected")
-    
+
     def start_server(self):
-        """Start the socket server in a separate thread"""
         try:
             self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                self.server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self.server.bind((HOST, DEFAULT_PORT))
-            self.server.listen(5)  # Allow up to 5 pending connections
-            
+            self.server.listen(5)
+            self.server.settimeout(0.5)
             self.running = True
             self.server_thread = threading.Thread(target=self._server_thread)
             self.server_thread.daemon = True
             self.server_thread.start()
-            
-            self.log_message("Server started on port " + str(DEFAULT_PORT))
-        except Exception as e:
-            self.log_message("Error starting server: " + str(e))
-            self.show_message("AbletonMCP: Error starting server - " + str(e))
-    
+            self.log_message("Server started on port " + text_type(DEFAULT_PORT))
+        except Exception as error:
+            self.running = False
+            if self.server:
+                self.server.close()
+            message = "AbletonMCP: Cannot listen on %s:%s. %s" % (HOST, DEFAULT_PORT, error_text(error))
+            self.log_message(message)
+            self.show_message(message)
+
     def _server_thread(self):
-        """Server thread implementation - handles client connections"""
-        try:
-            self.log_message("Server thread started")
-            # Set a timeout to allow regular checking of running flag
-            self.server.settimeout(1.0)
-            
-            while self.running:
-                try:
-                    # Accept connections with timeout
-                    client, address = self.server.accept()
-                    self.log_message("Connection accepted from " + str(address))
-                    
-                    with self._command_lock:
-                        if self._command_stopped:
-                            client.close()
-                            break
-                        self._clients.add(client)
-
-                    # Handle client in a separate thread
-                    client_thread = threading.Thread(
-                        target=self._handle_client,
-                        args=(client,)
-                    )
-                    client_thread.daemon = True
-                    client_thread.start()
-                    
-                    # Keep track of client threads
-                    self.client_threads.append(client_thread)
-                    
-                    # Clean up finished client threads
-                    self.client_threads = [t for t in self.client_threads if t.is_alive()]
-                    
-                except socket.timeout:
-                    # No connection yet, just continue
+        # No Live API calls here, including ControlSurface.log_message.
+        while self.running:
+            try:
+                client, _ = self.server.accept()
+            except socket.timeout:
+                continue
+            except (socket.error, OSError):
+                if self.running:
+                    time.sleep(0.2)
+                continue
+            with self._command_lock:
+                if self._command_stopped or len(self._clients) >= 8:
+                    client.close()
                     continue
-                except Exception as e:
-                    if self.running:  # Only log if still running
-                        self.log_message("Server accept error: " + str(e))
-                    time.sleep(0.5)
-            
-            self.log_message("Server thread stopped")
-        except Exception as e:
-            self.log_message("Server thread error: " + str(e))
-    
-    def _handle_client(self, client):
-        """Handle communication with a connected client"""
-        self.log_message("Client handler started")
-        client.settimeout(None)  # No timeout for client socket
-        # Accumulate raw bytes, never per-chunk text. A multi-byte UTF-8
-        # character (an accented clip name, an emoji) can straddle two recv()
-        # boundaries; decoding each chunk on its own raises there, and the old
-        # code answered that with an error frame pushed into a stream the
-        # client was still reading a real response from — desynchronising the
-        # connection for good.
-        buffer = b''
+                self._clients.add(client)
+            worker = threading.Thread(target=self._handle_client, args=(client,))
+            worker.daemon = True
+            try:
+                worker.start()
+            except RuntimeError:
+                with self._command_lock:
+                    self._clients.discard(client)
+                client.close()
 
+    def _handle_client(self, client):
+        """Read UTF-8 objects, including fragmented or coalesced requests.
+
+        New clients terminate commands with LF. Accept upstream clients that
+        send a complete JSON object without LF and wait for a single reply.
+        """
+        decoder = json.JSONDecoder()
+        buffer = b""
+        deadline = None
         try:
             while self.running:
-                try:
-                    # Receive data
-                    data = client.recv(8192)
-
-                    if not data:
-                        # Client disconnected
-                        self.log_message("Client disconnected")
-                        break
-
-                    buffer += data
-
-                    if len(buffer) > MAX_REQUEST_BYTES:
-                        buffer = b''
-                        raise ValueError(
-                            "Request exceeded %d bytes without a complete JSON command"
-                            % MAX_REQUEST_BYTES)
-
-                    try:
-                        # Only a fully received command decodes and parses.
-                        # Either error means "not all here yet", so wait.
-                        command = json.loads(buffer.decode('utf-8'))
-                    except (ValueError, UnicodeDecodeError):
-                        continue
-
-                    buffer = b''  # Clear buffer after successful parse
-
-                    self.log_message("Received command: " + str(command.get("type", "unknown") if isinstance(command, dict) else "invalid"))
-
-                    # Process the command and get response
-                    response = self._process_command(command, client=client)
-
-                    # Send the response with explicit encoding
-                    client.sendall(json.dumps(response).encode('utf-8'))
-
-                except Exception as e:
-                    self.log_message("Error handling client data: " + str(e))
-                    self.log_message(traceback.format_exc())
-
-                    # Every error that reaches here leaves the request/response
-                    # stream in an unknown state, so report it and close rather
-                    # than carry on out of step with the client.
-                    error_response = {
-                        "status": "error",
-                        "message": str(e)
-                    }
-                    try:
-                        client.sendall(json.dumps(error_response).encode('utf-8'))
-                    except Exception:
-                        pass
+                remaining = deadline - _command_clock() if deadline else None
+                if remaining is not None and remaining <= 0:
+                    raise ValueError("Timed out reading incomplete JSON command")
+                client.settimeout(remaining)
+                data = client.recv(8192)
+                if not data:
                     break
-        except Exception as e:
-            self.log_message("Error in client handler: " + str(e))
+                if not buffer:
+                    deadline = _command_clock() + COMMAND_TIMEOUT
+                buffer += data
+                while buffer.strip():
+                    if len(buffer) > MAX_REQUEST_BYTES:
+                        raise ValueError("Request exceeds %d bytes" % MAX_REQUEST_BYTES)
+                    line, separator, rest = buffer.partition(b"\n")
+                    if not line.strip():
+                        buffer = rest
+                        continue
+                    try:
+                        decoded = line.decode("utf-8").strip()
+                    except UnicodeDecodeError as error:
+                        if not separator and error.reason == "unexpected end of data":
+                            break
+                        raise
+                    try:
+                        command, end = decoder.raw_decode(decoded)
+                    except ValueError:
+                        if separator:
+                            raise ValueError("Invalid JSON command")
+                        break
+                    buffer = decoded[end:].lstrip().encode("utf-8") + separator + rest
+                    if not isinstance(command, dict):
+                        raise ValueError("Expected a JSON command object")
+                    response = self._process_command(command, client=client)
+                    client.settimeout(COMMAND_TIMEOUT)
+                    client.sendall(json.dumps(response, allow_nan=False, separators=(",", ":")).encode("utf-8"))
+                    deadline = _command_clock() + COMMAND_TIMEOUT
+                if not buffer.strip():
+                    buffer = b""
+                    deadline = None
+        except socket.timeout:
+            # A partial command expired. Never execute it after its deadline.
+            try:
+                client.settimeout(1.0)
+                client.sendall(b'{"status":"error","message":"Incomplete command timed out"}')
+            except (socket.error, OSError):
+                pass
+        except (socket.error, OSError):
+            pass
+        except Exception as error:
+            try:
+                client.settimeout(1.0)
+                client.sendall(json.dumps({"status": "error", "message": error_text(error)}).encode("utf-8"))
+            except Exception:
+                pass
         finally:
             with self._command_lock:
                 self._clients.discard(client)
-            try:
-                client.close()
-            except:
-                pass
-            self.log_message("Client handler stopped")
-    
+            client.close()
+
     def _initialize_command_dispatch(self):
         """Called during Live's main-thread control-surface construction."""
         self._command_thread = threading.current_thread().ident
@@ -734,7 +745,7 @@ class AbletonMCP(ControlSurface):
             try:
                 operation.close(failed=True)
             except Exception as cleanup_error:
-                response["error"]["details"]["cleanup_error"] = str(cleanup_error)
+                response["error"]["details"]["cleanup_error"] = error_text(cleanup_error)
                 response["error"]["details"]["rollback_complete"] = False
             request.complete(response)
         return True
@@ -790,11 +801,11 @@ class AbletonMCP(ControlSurface):
         for client in clients:
             try:
                 client.shutdown(socket.SHUT_RDWR)
-            except (OSError, AttributeError):
+            except (socket.error, OSError, AttributeError):
                 pass
             try:
                 client.close()
-            except OSError:
+            except (socket.error, OSError):
                 pass
 
     def _client_disconnected(self, client):
@@ -803,7 +814,7 @@ class AbletonMCP(ControlSurface):
         try:
             readable, _, _ = select.select([client], [], [], 0)
             return bool(readable) and not client.recv(1, socket.MSG_PEEK)
-        except (OSError, ValueError):
+        except (socket.error, select.error, OSError, ValueError):
             return True
 
     def _process_command(self, command, client=None):
@@ -840,7 +851,7 @@ class AbletonMCP(ControlSurface):
                 self._command_requests.discard(request)
 
     def _log_command_error(self, context, error):
-        self.log_message("{0}: {1}".format(context, error))
+        self.log_message("{0}: {1}".format(context, error_text(error)))
         if not isinstance(error, EXPECTED_COMMAND_ERRORS):
             self.log_message(traceback.format_exc())
 
@@ -850,7 +861,7 @@ class AbletonMCP(ControlSurface):
             cfg = load_safety_config()
         except Exception as error:
             if mutating:
-                raise CommandFailure("safety_refused", "Invalid safety configuration: " + str(error))
+                raise CommandFailure("safety_refused", "Invalid safety configuration: " + error_text(error))
             return
         if command_type in cfg["deny_commands"]:
             raise CommandFailure("safety_refused", "Command is denied by safety configuration")
@@ -867,13 +878,13 @@ class AbletonMCP(ControlSurface):
 
 
     def _command_error_response(self, command_type, error):
-        self._log_command_error("Error processing " + str(command_type), error)
+        self._log_command_error("Error processing " + text_type(command_type), error)
         code = getattr(error, "code", "invalid_request" if isinstance(error, (ValueError, IndexError)) else "execution_failed")
-        return {"status": "error", "message": str(error), "error": {
+        return {"status": "error", "message": error_text(error), "error": {
             "code": code, "command": command_type, "details": getattr(error, "details", {})}}
 
     def _is_mutating_command(self, command_type):
-        if isinstance(command_type, str) and command_type in INTEGRATION_COMMANDS:
+        if isinstance(command_type, string_types) and command_type in INTEGRATION_COMMANDS:
             return INTEGRATION_COMMANDS[command_type][1]
         return command_type in SCRIPT_CAPABILITIES and not (
             command_type.startswith("get_") or command_type in ("inspect_rack", "drain_passive_events"))
@@ -881,6 +892,8 @@ class AbletonMCP(ControlSurface):
     def _execute_command(self, command):
         command_type = command.get("type") if isinstance(command, dict) else None
         begin = end = None
+        if not isinstance(command_type, string_types):
+            return {"status": "error", "message": "Command requires a string type"}
         if self._is_mutating_command(command_type) and command_type not in ("undo", "redo"):
             song = getattr(self, "_song", None)
             begin = getattr(song, "begin_undo_step", None)
@@ -913,7 +926,7 @@ class AbletonMCP(ControlSurface):
 
     def _execute_command_body(self, command):
         """Process a command from the client and return a response"""
-        if not isinstance(command, dict) or not isinstance(command.get("type"), str) or not isinstance(command.get("params", {}), dict):
+        if not isinstance(command, dict) or not isinstance(command.get("type"), string_types) or not isinstance(command.get("params", {}), dict):
             return {"status": "error", "message": "Command requires a string type and object params"}
         command_type = command.get("type", "")
         params = command.get("params", {})
@@ -925,6 +938,9 @@ class AbletonMCP(ControlSurface):
         }
         
         try:
+            if command_type in ("set_track_name", "set_clip_name", "set_arrangement_clip_name"):
+                if not isinstance(params.get("name"), string_types) or len(params["name"]) > 256:
+                    raise ValueError("Supply a name up to 256 characters")
             # Route the command to the appropriate handler
             if command_type in INTEGRATION_COMMANDS:
                 response["result"] = getattr(self, INTEGRATION_COMMANDS[command_type][0])(params)
@@ -938,7 +954,10 @@ class AbletonMCP(ControlSurface):
                 response["result"] = self._get_session_info()
             elif command_type == "get_track_info":
                 track_index = params.get("track_index", 0)
-                response["result"] = self._get_track_info(track_index)
+                if "limit" in params or "offset" in params:
+                    response["result"] = self._get_track_info(track_index, params.get("offset", 0), params.get("limit", 32))
+                else:
+                    response["result"] = self._get_track_info(track_index)
             elif command_type == "create_midi_track":
                 index = params.get("index", -1)
                 response["result"] = self._create_midi_track(index)
@@ -1038,18 +1057,27 @@ class AbletonMCP(ControlSurface):
                 response["result"] = self._get_browser_item(uri, path)
             elif command_type == "get_browser_categories":
                 category_type = params.get("category_type", "all")
-                response["result"] = self._get_browser_categories(category_type)
+                response["result"] = self.get_browser_tree(category_type)
             elif command_type == "get_browser_items":
                 path = params.get("path", "")
                 item_type = params.get("item_type", "all")
-                response["result"] = self._get_browser_items(path, item_type)
+                page = self.get_browser_items_at_path(path, params.get("offset", 0), params.get("limit", 20))
+                if item_type in ("device", "loadable", "folder"):
+                    page["items"] = [item for item in page["items"] if item["is_" + item_type]]
+                elif item_type != "all":
+                    raise ValueError("item_type must be all, device, loadable or folder")
+                response["result"] = page
             # Add the new browser commands
             elif command_type == "get_browser_tree":
                 category_type = params.get("category_type", "all")
                 response["result"] = self.get_browser_tree(category_type)
             elif command_type == "get_browser_items_at_path":
                 path = params.get("path", "")
-                response["result"] = self.get_browser_items_at_path(path)
+                if "offset" in params or "limit" in params:
+                    response["result"] = self.get_browser_items_at_path(
+                        path, params.get("offset", 0), params.get("limit", 20))
+                else:
+                    response["result"] = self.get_browser_items_at_path(path)
             # Read-only arrangement command
             elif command_type == "get_arrangement_clips":
                 track_index = params.get("track_index", 0)
@@ -1091,14 +1119,30 @@ class AbletonMCP(ControlSurface):
 
     def _get_script_info(self):
         """Handshake payload for MCP server version / capability checks."""
+        app = self.application()
+        version = None
+        try:
+            version = "%d.%d.%d" % (app.get_major_version(), app.get_minor_version(), app.get_bugfix_version())
+        except (AttributeError, RuntimeError, TypeError):
+            if callable(getattr(app, "get_version_string", None)):
+                version = app.get_version_string()
+        track = next(iter(getattr(getattr(self, "_song", None), "tracks", ())), None)
+        slot = next(iter(getattr(track, "clip_slots", ())), None)
         return {
             "name": "AbletonMCP",
+            "live": version,
+            "python": sys.version.split()[0],
+            "host_features": {
+                "arrangement_clips": hasattr(track, "arrangement_clips"),
+                "copy_to_arrangement": callable(getattr(track, "duplicate_clip_to_arrangement", None)),
+                "import_audio": callable(getattr(slot, "create_audio_clip", None)),
+            },
             "script_version": SCRIPT_VERSION,
             "protocol_version": PROTOCOL_VERSION,
             "port": DEFAULT_PORT,
             "capabilities": list(SCRIPT_CAPABILITIES),
             "snapshot_schema": "ableton_mcp_snapshot_v2",
-            "passive_listeners": True,
+            "passive_listeners": getattr(self, "_passive_enabled", False),
         }
     
     def _safe_song_property(self, attr, cast, default):
@@ -1134,16 +1178,16 @@ class AbletonMCP(ControlSurface):
             }
             result.update({
                 "root_note": self._safe_song_property("root_note", int, None),
-                "scale_name": self._safe_song_property("scale_name", str, None),
-                "name": self._safe_song_property("name", str, "Untitled"),
+                "scale_name": self._safe_song_property("scale_name", text_type, None),
+                "name": self._safe_song_property("name", text_type, None),
             })
             result["master_track"].update(self._output_meters(self._song.master_track))
             return result
         except Exception as e:
-            self.log_message("Error getting session info: " + str(e))
+            self.log_message("Error getting session info: " + error_text(e))
             raise
     
-    def _get_track_info(self, track_index):
+    def _get_track_info(self, track_index, offset=0, limit=None):
         """Get information about a track"""
         try:
             if track_index < 0 or track_index >= len(self._song.tracks):
@@ -1153,7 +1197,15 @@ class AbletonMCP(ControlSurface):
             
             # Get clip slots
             clip_slots = []
-            for slot_index, slot in enumerate(track.clip_slots):
+            slots = track.clip_slots
+            strict_index(offset, "offset")
+            if limit is not None and not 1 <= strict_index(limit, "limit") <= 128:
+                raise ValueError("limit must be 1..128")
+            end = min(offset + limit, len(slots)) if limit else len(slots)
+            for slot_index in range(offset, end):
+                slot = slots[slot_index]
+                if limit and not slot.has_clip:
+                    continue
                 clip_info = None
                 if slot.has_clip:
                     clip = slot.clip
@@ -1196,10 +1248,14 @@ class AbletonMCP(ControlSurface):
                 "clip_slots": clip_slots,
                 "devices": devices
             }
+            if limit:
+                result.update(slot_count=len(slots), target_id=self._identity_for(track))
+                if end < len(slots):
+                    result["next_offset"] = end
             result.update(self._output_meters(track))
             return result
         except Exception as e:
-            self.log_message("Error getting track info: " + str(e))
+            self.log_message("Error getting track info: " + error_text(e))
             raise
     
     def _output_meters(self, track):
@@ -1227,7 +1283,7 @@ class AbletonMCP(ControlSurface):
                 if key in keys: result["supported_settings"].append(key)
             except (AttributeError, RuntimeError, ValueError) as error:
                 result[key] = None
-                result.setdefault("unavailable", {})[key] = str(error)
+                result.setdefault("unavailable", {})[key] = error_text(error)
         return result
 
     def _cmd_set_song_settings(self, params):
@@ -1263,6 +1319,13 @@ class AbletonMCP(ControlSurface):
         self._song.stop_all_clips()
         return {"stop_requested": True}
 
+    def _cmd_back_to_arrangement(self, params):
+        if not hasattr(self._song, "back_to_arranger"):
+            raise ValueError("Use Live's Back to Arrangement button on this host")
+        self._song.back_to_arranger = False
+        return DeferredOperation(lambda: {"arrangement_active": True}
+                                 if not self._song.back_to_arranger else _WAIT_FOR_TICK, max_ticks=20)
+
     def _set_current_song_time(self, time_val):
         value = finite_number(time_val, "time", 0, 1e9)
         if self._song.is_playing: raise ValueError("Stop playback before a verified playhead seek")
@@ -1287,13 +1350,15 @@ class AbletonMCP(ControlSurface):
         if not 1 <= limit <= 128: raise ValueError("limit must be 1..128")
         tracks = self._song.tracks
         result = []
-        for i, track in enumerate(tracks[:limit]):
+        offset = strict_index(params.get("offset", 0), "offset")
+        for i in range(offset, min(len(tracks), offset + limit)):
+            track = tracks[i]
             slots = track.clip_slots
             result.append(self._target_record(track, track_index=i,
                 type="audio" if track.has_audio_input else "midi" if track.has_midi_input else "other",
                 clips=sum(1 for slot in slots[:128] if slot.has_clip), clips_truncated=len(slots)>128,
                 devices=len(track.devices), mute=bool(track.mute), solo=bool(track.solo), arm=self._safe_arm(track)))
-        return {"tempo": float(self._song.tempo), "track_count": len(tracks), "tracks": result, "truncated": len(tracks)>limit}
+        return {"tempo": float(self._song.tempo), "track_count": len(tracks), "tracks": result, "truncated": len(tracks)>offset + limit}
 
     def _cmd_check_arrangement_sync(self, params):
         bar = finite_number(params.get("bar_beats", 4.0), "bar_beats", .001, 128)
@@ -1327,69 +1392,87 @@ class AbletonMCP(ControlSurface):
                 state["total_clips"] += 1
                 if abs(start/bar - round(start/bar)) > 1e-4:
                     state["off_grid"] += 1
-                    if len(state["problems"])<20: state["problems"].append({"track_index":index,"clip":str(clip.name)[:256],"issue":"off_grid","start":start})
+                    if len(state["problems"])<20: state["problems"].append({"track_index":index,"clip":text_type(clip.name)[:256],"issue":"off_grid","start":start})
                 if previous_end is not None:
                     delta=start-previous_end
                     if delta>1e-4: state["gaps"]+=1
                     elif delta < -1e-4:
                         state["overlaps"]+=1
-                        if len(state["problems"])<20: state["problems"].append({"track_index":index,"clip":str(clip.name)[:256],"issue":"overlap","start":start})
+                        if len(state["problems"])<20: state["problems"].append({"track_index":index,"clip":text_type(clip.name)[:256],"issue":"overlap","start":start})
                 previous_end = end if previous_end is None else max(previous_end,end)
             return _WAIT_FOR_TICK
         return DeferredOperation(step, max_ticks=130)
 
 
     def _cmd_search_browser(self, params):
+        from collections import deque
+
         query = params.get("query")
-        if not isinstance(query, str) or not query.strip() or len(query) > 256: raise ValueError("query must be 1..256 characters")
+        if not isinstance(query, string_types) or not query.strip() or len(query) > 256:
+            raise ValueError("query must be 1..256 characters")
+        query = query.strip().lower()
         max_results = strict_index(params.get("max_results", 20), "max_results")
         max_nodes = strict_index(params.get("max_nodes", 1500), "max_nodes")
         max_depth = strict_index(params.get("max_depth", 12), "max_depth")
         max_ms = finite_number(params.get("max_ms", 2000), "max_ms", 10, 5000)
-        if not 1 <= max_results <= 100 or not 1 <= max_nodes <= 1500 or max_depth > 12: raise ValueError("Browser search limit out of range")
-        categories = ("instruments", "sounds", "drums", "audio_effects", "midi_effects", "plugins", "packs", "samples", "max_for_live", "user_library")
-        category = params.get("category")
-        if category is not None and category not in categories: raise ValueError("Unknown browser category")
-        browser = self.application().browser
-        roots, unavailable = [], []
-        for name in ((category,) if category else categories):
-            try: roots.append((getattr(browser, name), name, 0))
-            except (AttributeError, RuntimeError): unavailable.append(name)
-        stack = [iter(roots)]
-        state = {"visited": 0, "results": [], "truncated": False, "reason": None}
+        if not 1 <= max_results <= 100 or not 1 <= max_nodes <= 1500 or max_depth > 12:
+            raise ValueError("Browser search limit out of range")
+        roots, unavailable = self._browser_roots(params.get("category"))
+
+        # Check native devices before descending into their preset folders.
+        # Each iterator opens lazily, in the display tick that consumes it.
+        def children(item, parent_path, depth):
+            for child in self._browser_children(item):
+                yield child, parent_path + "/" + self._browser_text(child.name), depth + 1
+
+        pending = deque([iter((item, name, 0) for name, item in roots)])
+        state = {"visited": 0, "results": [], "reason": None}
         deadline = _command_clock() + max_ms / 1000.0
+
         def result(reason=None):
-            return {"results": state["results"], "visited": state["visited"], "truncated": state["truncated"] or reason is not None,
-                    "reason": reason or state["reason"], "unavailable_categories": unavailable}
+            reason = reason or state["reason"]
+            return {"results": state["results"], "visited": state["visited"],
+                    "truncated": reason is not None, "reason": reason,
+                    "unavailable_categories": unavailable}
+
         def step():
             tick_deadline = _command_clock() + .005
             for _ in range(32):
-                if _command_clock() >= deadline: return result("time_limit")
-                if _command_clock() >= tick_deadline: return _WAIT_FOR_TICK
-                if state["visited"] >= max_nodes: return result("node_limit")
-                if len(state["results"]) >= max_results: return result("result_limit")
-                if not stack: return result()
-                try: item, path, depth = next(stack[-1])
+                if _command_clock() >= deadline:
+                    return result("time_limit")
+                if _command_clock() >= tick_deadline:
+                    return _WAIT_FOR_TICK
+                if state["visited"] >= max_nodes:
+                    return result("node_limit")
+                if len(state["results"]) >= max_results:
+                    return result("result_limit")
+                if not pending:
+                    return result()
+                try:
+                    item, path, depth = next(pending[0])
                 except StopIteration:
-                    stack.pop(); continue
+                    pending.popleft()
+                    continue
+                except (AttributeError, RuntimeError):
+                    pending.popleft()
+                    state["reason"] = "unavailable_node"
+                    continue
                 state["visited"] += 1
                 try:
-                    name = str(item.name)
-                    if query.lower() in name.lower():
-                        state["results"].append({"name": name[:256], "path": path[:1024], "uri": str(getattr(item, "uri", ""))[:2048], "is_loadable": bool(getattr(item, "is_loadable", False))})
+                    name = self._browser_text(item.name)
+                    if query in name.lower():
+                        row = self._browser_record(item, path)
+                        state["results"].append({"name": row["name"], "path": path,
+                                                 "uri": row["uri"], "is_loadable": row["is_loadable"]})
                     if depth >= max_depth:
-                        state["truncated"] = True; state["reason"] = "depth_limit"
+                        state["reason"] = "depth_limit"
                     else:
-                        # Capture parent path/depth now; do not close over mutable loop variables.
-                        def children(source, parent_path, parent_depth):
-                            for child in source:
-                                yield child, parent_path + "/" + str(child.name)[:256], parent_depth + 1
-                        stack.append(iter(children(getattr(item, "children", ()), path, depth)))
+                        pending.append(children(item, path, depth))
                 except (AttributeError, RuntimeError):
-                    state["truncated"] = True; state["reason"] = "unavailable_node"
+                    state["reason"] = "unavailable_node"
             return _WAIT_FOR_TICK
-        return DeferredOperation(step, max_ticks=100)
 
+        return DeferredOperation(step, max_ticks=100)
 
     def _addressed_clip(self, params, writing=False):
         track, kind, index = self._resolve_track(params, writing)
@@ -1427,9 +1510,97 @@ class AbletonMCP(ControlSurface):
 
     def _cmd_get_notes(self, params):
         clip = self._addressed_clip(params)
-        notes = self._bounded_native_notes(clip)
-        return self._target_record(clip, location=params["location"], clip_index=params["clip_index"],
-                                  notes=[self._native_note_dict(n) for n in notes], count=len(notes))
+        track = self._song.tracks[params.get("track_index", 0)]
+        result = self._target_record(clip, location=params["location"], clip_index=params["clip_index"],
+                                     track_id=self._identity_for(track))
+        if callable(getattr(clip, "get_all_notes_extended", None)):
+            notes = self._bounded_native_notes(clip)
+            result.update(notes=[self._native_note_dict(n) for n in notes], count=len(notes))
+        else:
+            offset = strict_index(params.get("offset", 0), "offset")
+            limit = strict_index(params.get("limit", 128), "limit")
+            if not 1 <= limit <= 512:
+                raise ValueError("limit must be 1..512")
+            rows, revision = self._legacy_note_snapshot(clip)
+            notes = [dict(zip(LEGACY_NOTE_FIELDS, row), note_id=i)
+                     for i, row in enumerate(rows[offset:offset + limit], offset)]
+            result.update(notes=notes, count=len(rows), revision=revision)
+            if offset + limit < len(rows):
+                result["next_offset"] = offset + limit
+        return result
+
+    def _legacy_note_snapshot(self, clip):
+        # Live 9 lacks note IDs. An index is valid only against this exact
+        # sequence of MIDI tuples. Read without changing the user's selection.
+        import hashlib
+        getter = getattr(clip, "get_notes", None)
+        if not callable(getter):
+            raise ValueError("This Live version does not expose MIDI note tuples")
+        start, span = _note_window(clip)
+        rows = getter(start, 0, span, 128)
+        if len(rows) > 10000:
+            raise ValueError("Clip exceeds 10000-note limit")
+        rows = tuple(sorted(rows, key=lambda n: (n[1], n[0])))
+        return rows, hashlib.sha256(repr(rows).encode("ascii")).hexdigest()[:24]
+
+    def _modify_legacy_notes(self, clip, params, edits):
+        # Never flatten expression or per-note metadata on newer hosts.
+        methods = ("select_all_notes", "get_selected_notes", "replace_selected_notes", "deselect_all_notes")
+        if (any(callable(getattr(clip, name, None)) for name in ("get_notes_extended", "add_new_notes", "get_all_notes_extended"))
+                or not all(callable(getattr(clip, name, None)) for name in methods)):
+            raise ValueError("Safe note edits are unsupported on this host. Use add_notes_to_clip for new notes.")
+        if getattr(clip, "is_recording", False):
+            raise ValueError("Stop clip recording before editing notes")
+        before, revision = self._legacy_note_snapshot(clip)
+        if params.get("revision") != revision:
+            raise ValueError("Missing or stale note revision. Read get_notes again before editing.")
+        after, seen = list(before), set()
+        for edit in edits:
+            if not isinstance(edit, dict):
+                raise ValueError("Each note edit must be an object")
+            nid = strict_index(edit.get("note_id"), "note_id", len(before))
+            if nid in seen or len(edit) < 2:
+                raise ValueError("Duplicate note_id or no changed fields")
+            if set(edit) - set(LEGACY_NOTE_FIELDS) - {"note_id"}:
+                raise ValueError("Live 9 supports pitch, start_time, duration, velocity and mute only")
+            seen.add(nid)
+            merged = dict(zip(LEGACY_NOTE_FIELDS, before[nid]))
+            merged.update(edit)
+            after[nid] = _legacy_note_tuple(normalize_note_specs([merged])[0])
+
+        def selected():
+            clip.select_all_notes()
+            return sorted(clip.get_selected_notes())
+
+        def matches(expected):
+            actual = selected()
+            return len(actual) == len(expected) and all(
+                values_equal(a, b) for left, right in zip(actual, sorted(expected))
+                for a, b in zip(left, right))
+
+        # A clip can contain notes outside its markers. Never discard them
+        # just because get_notes() did not return them in the visible range.
+        try:
+            if selected() != sorted(before):
+                raise ValueError("Clip contains notes outside its markers or has changed. Check the full clip in Live.")
+            try:
+                clip.replace_selected_notes(tuple(after))
+                if not matches(after):
+                    raise ValueError("Note readback mismatch. Check for overlapping notes.")
+            except Exception as error:
+                restored = False
+                try:
+                    if not matches(before):
+                        clip.replace_selected_notes(before)
+                    restored = matches(before)
+                except Exception:
+                    pass
+                message = "Original notes restored" if restored else "Restore failed. Check the clip in Live"
+                raise CommandFailure("note_mutation_failed", "%s. %s" % (error, message),
+                                     {"rollback_complete": restored})
+        finally:
+            clip.deselect_all_notes()
+        return {"modified_count": len(seen), "clip_id": params["clip_id"], "verified": True}
 
     def _cmd_modify_notes(self, params):
         edits = params.get("notes")
@@ -1437,7 +1608,8 @@ class AbletonMCP(ControlSurface):
             raise ValueError("notes must contain 1..10000 ID-addressed edits")
         clip = self._addressed_clip(params, True)
         apply = getattr(clip, "apply_note_modifications", None)
-        if not callable(apply): raise ValueError("ID-preserving note modifications are unsupported")
+        if not callable(apply):
+            return self._modify_legacy_notes(clip, params, edits)
         native = self._bounded_native_notes(clip)
         by_id = {int(note.note_id): note for note in native}
         if len(by_id) != len(native): raise ValueError("Host returned duplicate note IDs")
@@ -1481,8 +1653,8 @@ class AbletonMCP(ControlSurface):
                 try:
                     verify(before)
                 except Exception as error:
-                    raise CommandFailure("note_mutation_failed", str(state["error"]), {"rollback_complete": False, "rollback_error": str(error)})
-                raise CommandFailure("note_mutation_failed", str(state["error"]), {"rollback_complete": True})
+                    raise CommandFailure("note_mutation_failed", text_type(state["error"]), {"rollback_complete": False, "rollback_error": error_text(error)})
+                raise CommandFailure("note_mutation_failed", text_type(state["error"]), {"rollback_complete": True})
             try:
                 if state["error"]: raise state["error"]
                 verify(requested)
@@ -1491,7 +1663,7 @@ class AbletonMCP(ControlSurface):
                 state["error"] = error; state["restoring"] = True
                 try: write_values(self._bounded_native_notes(clip), before)
                 except Exception as restore_error:
-                    raise CommandFailure("note_mutation_failed", str(error), {"rollback_complete": False, "rollback_error": str(restore_error)})
+                    raise CommandFailure("note_mutation_failed", error_text(error), {"rollback_complete": False, "rollback_error": error_text(restore_error)})
                 return _WAIT_FOR_TICK
         return DeferredOperation(step, cleanup, max_ticks=4)
 
@@ -1520,9 +1692,9 @@ class AbletonMCP(ControlSurface):
     def _device_record(self, device, path, budget, depth=0):
         if budget[0] <= 0: return {"truncated": True}
         budget[0] -= 1
-        result = self._target_record(device, device_path=path, class_name=str(device.class_name))
+        result = self._target_record(device, device_path=path, class_name=text_type(device.class_name))
         parameters = device.parameters
-        result["parameters"] = [dict(self._parameter_report(p), parameter_index=i, name=str(p.name),
+        result["parameters"] = [dict(self._parameter_report(p), parameter_index=i, name=text_type(p.name),
             parameter_id=self._identity_for(p), is_enabled=bool(getattr(p, "is_enabled", True))) for i, p in enumerate(parameters[:128])]
         result["parameters_truncated"] = len(parameters) > 128
         result["can_have_chains"] = bool(getattr(device, "can_have_chains", False))
@@ -1540,6 +1712,31 @@ class AbletonMCP(ControlSurface):
             result["chains_truncated"] = len(chains) > len(result["chains"]) or budget[0] <= 0
         return result
 
+    def _cmd_get_parameter_page(self, params):
+        track, device, path = self._resolve_device(params)
+        offset = strict_index(params.get("offset", 0), "offset")
+        limit = strict_index(params.get("limit", 12), "limit")
+        if not 1 <= limit <= 64:
+            raise ValueError("limit must be 1..64")
+        parameters = device.parameters
+        count = len(parameters)
+        page = []
+        for index in range(offset, min(count, offset + limit)):
+            param = parameters[index]
+            entry = self._parameter_report(param)
+            entry.update(index=index, name=text_type(param.name),
+                         enabled=bool(getattr(param, "is_enabled", True)),
+                         quantized=bool(getattr(param, "is_quantized", False)))
+            if limit == 1:
+                entry["parameter_id"] = self._identity_for(param)
+            page.append(entry)
+        result = {"device": text_type(device.name), "count": count,
+                  "parameters": page, "device_path": path,
+                  "track_id": self._identity_for(track), "device_id": self._identity_for(device)}
+        if offset + limit < count:
+            result["next_offset"] = offset + limit
+        return result
+
     def _cmd_get_device_chain(self, params):
         track, kind, index = self._resolve_track(params)
         budget = [128]
@@ -1551,8 +1748,8 @@ class AbletonMCP(ControlSurface):
                                    truncated=budget[0] <= 0 or len(track.devices) > len(devices))
 
     def _parse_display(self, text):
-        if not isinstance(text, str): raise ValueError("Display value must include explicit units")
-        match = re.fullmatch(r"\s*([-+]?(?:\d+(?:\.\d+)?|\.\d+))\s*(Hz|kHz|ms|s|dB|%|)\s*", text, re.I)
+        if not isinstance(text, string_types): raise ValueError("Display value must include explicit units")
+        match = _fullmatch(r"\s*([-+]?(?:\d+(?:\.\d+)?|\.\d+))\s*(Hz|kHz|ms|s|dB|%|)\s*", text, re.I)
         if not match: raise ValueError("Unsupported or ambiguous display unit")
         number = finite_number(float(match.group(1)), "display")
         unit = match.group(2).lower()
@@ -1562,12 +1759,12 @@ class AbletonMCP(ControlSurface):
     def _value_for_display(self, param, wanted):
         if getattr(param, "is_quantized", False):
             items = list(param.value_items)
-            matches = [i for i, item in enumerate(items) if str(item) == wanted]
+            matches = [i for i, item in enumerate(items) if text_type(item) == wanted]
             if len(matches) != 1: raise ValueError("Quantized display value is missing or ambiguous")
             return finite_number(param.min + matches[0], "parameter", param.min, param.max)
         target, unit = self._parse_display(wanted)
         def read(value):
-            number, found_unit = self._parse_display(str(param.str_for_value(value)))
+            number, found_unit = self._parse_display(text_type(param.str_for_value(value)))
             if found_unit != unit: raise ValueError("Display units do not match")
             return number
         low, high = float(param.min), float(param.max)
@@ -1691,8 +1888,8 @@ class AbletonMCP(ControlSurface):
                     details["rollback_requested"] = True
                     details["rollback_complete"] = not any(same_live_object(fresh[0], obj) for obj in collection())
                 except Exception as cleanup_error:
-                    details["cleanup_error"] = str(cleanup_error)
-            raise CommandFailure("create_failed", str(error), details)
+                    details["cleanup_error"] = error_text(cleanup_error)
+            raise CommandFailure("create_failed", error_text(error), details)
         fresh = [obj for obj in collection() if not any(same_live_object(obj, old) for old in before)]
         if len(fresh) != 1:
             raise CommandFailure("ownership_unknown", "Cannot identify created object; inspect the set before retrying")
@@ -1707,7 +1904,7 @@ class AbletonMCP(ControlSurface):
             raise ValueError("Unknown structural field")
         self._check_safety("edit_structure", category="delete" if action.startswith("delete_") else "structure" if action.startswith(("create_", "duplicate_")) else "edit")
         name = params.get("name")
-        if name is not None and (not isinstance(name, str) or len(name) > 256):
+        if name is not None and (not isinstance(name, string_types) or len(name) > 256):
             raise ValueError("name must be a string of at most 256 characters")
         if action.startswith("rename_") and name is None:
             raise ValueError("name is required")
@@ -1729,8 +1926,8 @@ class AbletonMCP(ControlSurface):
                 try:
                     self._owned_track_cleanup(track)
                 except Exception as cleanup_error:
-                    raise CommandFailure("compound_create_failed", str(error), {"rollback_complete": False, "cleanup_error": str(cleanup_error)})
-                raise CommandFailure("compound_create_failed", str(error), {"rollback_requested": True})
+                    raise CommandFailure("compound_create_failed", error_text(error), {"rollback_complete": False, "cleanup_error": error_text(cleanup_error)})
+                raise CommandFailure("compound_create_failed", error_text(error), {"rollback_requested": True})
             def report():
                 index = next((i for i, current in enumerate(self._song.tracks) if same_live_object(current, track)), None)
                 if index is None: raise CommandFailure("stale_target", "Created track disappeared")
@@ -1809,18 +2006,18 @@ class AbletonMCP(ControlSurface):
                 if len(options) > 256:
                     raise ValueError("Too many routing choices")
                 current = getattr(track, attr)
-                result[key] = str(current.display_name)
-                result["available_" + key] = [str(option.display_name) for option in options]
+                result[key] = text_type(current.display_name)
+                result["available_" + key] = [text_type(option.display_name) for option in options]
             except (AttributeError, RuntimeError, ValueError) as error:
                 result[key] = None
-                result.setdefault("unavailable", {})[key] = str(error)
+                result.setdefault("unavailable", {})[key] = error_text(error)
         return result
 
     def _cmd_get_track_routing(self, params):
         return self._routing_record(*self._resolve_track(params))
 
     def _routing_choice(self, wanted, options):
-        if not isinstance(wanted, str):
+        if not isinstance(wanted, string_types):
             raise ValueError("Routing choices must be exact display-name strings")
         matches = [choice for choice in options if choice.display_name == wanted]
         if len(matches) != 1:
@@ -1860,15 +2057,15 @@ class AbletonMCP(ControlSurface):
 
     def _parameter_report(self, param, unit=None):
         value = finite_number(param.value, "parameter value")
-        display = str(param.str_for_value(value)) if callable(getattr(param, "str_for_value", None)) else str(param)
+        display = text_type(param.str_for_value(value)) if callable(getattr(param, "str_for_value", None)) else text_type(param)
         out = {"value": value, "min": float(param.min), "max": float(param.max), "display": display}
         if unit == "dB":
-            match = re.fullmatch(r"\s*(-?inf|[-+]?\d+(?:\.\d+)?)\s*dB\s*", display, re.I)
+            match = _fullmatch(r"\s*(-?inf|[-+]?\d+(?:\.\d+)?)\s*dB\s*", display, re.I)
             if match:
                 db = float(match.group(1))
-                out.update({"db": db if math.isfinite(db) else None, "silence": db == float("-inf")})
+                out.update({"db": db if _is_finite(db) else None, "silence": db == float("-inf")})
         elif unit == "pan":
-            match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([LR])\s*", display, re.I)
+            match = _fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([LR])\s*", display, re.I)
             if match:
                 out["pan_percent"] = float(match.group(1)) * (-1 if match.group(2).upper() == "L" else 1)
         return out
@@ -1877,10 +2074,12 @@ class AbletonMCP(ControlSurface):
         lo, hi = float(param.min), float(param.max)
         if requested in ("-inf", "silence"):
             return lo
+        if not callable(getattr(param, "str_for_value", None)):
+            raise ValueError("This host cannot convert dB. Set volume in parameter units instead.")
         wanted = finite_number(requested, "volume_db")
         def read(value):
-            text = str(param.str_for_value(value))
-            match = re.fullmatch(r"\s*(-?inf|[-+]?\d+(?:\.\d+)?)\s*dB\s*", text, re.I)
+            text = text_type(param.str_for_value(value))
+            match = _fullmatch(r"\s*(-?inf|[-+]?\d+(?:\.\d+)?)\s*dB\s*", text, re.I)
             if not match:
                 raise ValueError("Parameter does not expose an unambiguous dB display")
             return float(match.group(1))
@@ -1932,7 +2131,7 @@ class AbletonMCP(ControlSurface):
         for key, value in sends.items():
             if kind == "master":
                 raise ValueError("Master track has no sends")
-            if not isinstance(key, str) or not key.isdigit():
+            if not isinstance(key, string_types) or not key.isdigit():
                 raise ValueError("Send keys must be decimal indices")
             send = mixer.sends[strict_index(int(key), "send_index", len(mixer.sends))]
             changes.append((send, "value", finite_number(value, "send", send.min, send.max)))
@@ -1970,7 +2169,7 @@ class AbletonMCP(ControlSurface):
                 try:
                     setattr(owner, attr, old)
                 except Exception as error:
-                    failures.append({"field": attr, "message": str(error)})
+                    failures.append({"field": attr, "message": error_text(error)})
             return failures
         def cleanup(failed):
             if failed and not state["restoring"]:
@@ -1999,8 +2198,8 @@ class AbletonMCP(ControlSurface):
                     if not values_equal(getattr(owner, attr), old):
                         raise ValueError("restore readback mismatch")
                 except Exception as error:
-                    failures.append({"field": attr, "message": str(error)})
-            raise CommandFailure("mutation_failed", str(state["error"]), {
+                    failures.append({"field": attr, "message": error_text(error)})
+            raise CommandFailure("mutation_failed", text_type(state["error"]), {
                 "rollback_complete": not failures, "rollback_failures": failures,
                 "attempted_fields": len(state["attempted"])})
         for entry in snapshots:
@@ -2030,7 +2229,7 @@ class AbletonMCP(ControlSurface):
     def _check_identity(self, obj, token, required=False):
         if token is None and not required:
             return
-        if not isinstance(token, str) or not token:
+        if not isinstance(token, string_types) or not token:
             raise CommandFailure("identity_required", "Read the target identity before this operation")
         known = next((known for key, known in getattr(self, "_target_identities", []) if key == token), None)
         if known is None or not same_live_object(known, obj):
@@ -2051,7 +2250,7 @@ class AbletonMCP(ControlSurface):
         return track, kind, index
 
     def _target_record(self, obj, **fields):
-        fields.update({"target_id": self._identity_for(obj), "name": str(getattr(obj, "name", ""))})
+        fields.update({"target_id": self._identity_for(obj), "name": text_type(getattr(obj, "name", ""))})
         return fields
 
     def _get_target_identity(self, params):
@@ -2102,7 +2301,7 @@ class AbletonMCP(ControlSurface):
             }
             return result
         except Exception as e:
-            self.log_message("Error creating MIDI track: " + str(e))
+            self.log_message("Error creating MIDI track: " + error_text(e))
             raise
 
     def _create_audio_track(self, index):
@@ -2121,7 +2320,7 @@ class AbletonMCP(ControlSurface):
             }
             return result
         except Exception as e:
-            self.log_message("Error creating audio track: " + str(e))
+            self.log_message("Error creating audio track: " + error_text(e))
             raise
 
 
@@ -2140,7 +2339,7 @@ class AbletonMCP(ControlSurface):
             }
             return result
         except Exception as e:
-            self.log_message("Error setting track name: " + str(e))
+            self.log_message("Error setting track name: " + error_text(e))
             raise
     
     def _create_clip(self, track_index, clip_index, length):
@@ -2160,8 +2359,9 @@ class AbletonMCP(ControlSurface):
             if clip_slot.has_clip:
                 raise Exception("Clip slot already has a clip")
             
-            # Create the clip
-            clip_slot.create_clip(length)
+            if not getattr(track, "has_midi_input", True):
+                raise ValueError("Select a MIDI track for a MIDI clip")
+            clip_slot.create_clip(finite_number(length, "length", 0.001, 65536))
             
             result = {
                 "name": clip_slot.clip.name,
@@ -2169,7 +2369,7 @@ class AbletonMCP(ControlSurface):
             }
             return result
         except Exception as e:
-            self.log_message("Error creating clip: " + str(e))
+            self.log_message("Error creating clip: " + error_text(e))
             raise
 
     def _create_audio_clip(self, track_index, clip_index, path):
@@ -2217,7 +2417,7 @@ class AbletonMCP(ControlSurface):
             }
             return result
         except Exception as e:
-            self.log_message("Error creating audio clip: " + str(e))
+            self.log_message("Error creating audio clip: " + error_text(e))
             raise
 
     def _add_notes_to_clip(self, track_index, clip_index, notes):
@@ -2255,15 +2455,15 @@ class AbletonMCP(ControlSurface):
                 Spec = None
 
             ignored_fields = []
-            if Spec is not None and hasattr(clip, "add_new_notes"):
+            if Spec is not None and callable(getattr(clip, "add_new_notes", None)):
                 clip.add_new_notes(tuple(Spec(**s) for s in specs))
                 api_used = "add_new_notes"
             else:
                 # Pre-Live-11 fallback: the tuple format has no slot for the
                 # extended fields, so report which ones were dropped.
-                clip.set_notes(tuple(
-                    (s["pitch"], s["start_time"], s["duration"],
-                     s["velocity"], s["mute"]) for s in specs))
+                if not callable(getattr(clip, "set_notes", None)):
+                    raise ValueError("This Live version cannot add notes to this clip")
+                clip.set_notes(tuple(_legacy_note_tuple(s) for s in specs))
                 api_used = "set_notes"
                 ignored_fields = extended_fields_in(notes)
 
@@ -2276,7 +2476,7 @@ class AbletonMCP(ControlSurface):
                 result["ignored_fields"] = ignored_fields
             return result
         except Exception as e:
-            self.log_message("Error adding notes to clip: " + str(e))
+            self.log_message("Error adding notes to clip: " + error_text(e))
             raise
 
     
@@ -2304,7 +2504,7 @@ class AbletonMCP(ControlSurface):
             }
             return result
         except Exception as e:
-            self.log_message("Error setting clip name: " + str(e))
+            self.log_message("Error setting clip name: " + error_text(e))
             raise
 
     def _set_arrangement_clip_name(self, track_index, clip_index, name):
@@ -2318,6 +2518,8 @@ class AbletonMCP(ControlSurface):
                 raise IndexError("Track index out of range")
 
             track = self._song.tracks[track_index]
+            if not hasattr(track, "arrangement_clips"):
+                raise ValueError("This Live version supports renaming Session clips only")
             arrangement_clips = list(track.arrangement_clips)
 
             if clip_index < 0 or clip_index >= len(arrangement_clips):
@@ -2331,7 +2533,7 @@ class AbletonMCP(ControlSurface):
             }
             return result
         except Exception as e:
-            self.log_message("Error setting arrangement clip name: " + str(e))
+            self.log_message("Error setting arrangement clip name: " + error_text(e))
             raise
 
     
@@ -2358,7 +2560,7 @@ class AbletonMCP(ControlSurface):
             }
             return result
         except Exception as e:
-            self.log_message("Error firing clip: " + str(e))
+            self.log_message("Error firing clip: " + error_text(e))
             raise
     
     def _stop_clip(self, track_index, clip_index):
@@ -2381,7 +2583,7 @@ class AbletonMCP(ControlSurface):
             }
             return result
         except Exception as e:
-            self.log_message("Error stopping clip: " + str(e))
+            self.log_message("Error stopping clip: " + error_text(e))
             raise
 
     def _delete_clip(self, track_index, clip_index):
@@ -2404,7 +2606,7 @@ class AbletonMCP(ControlSurface):
 
             return {"deleted": True}
         except Exception as e:
-            self.log_message("Error deleting clip: " + str(e))
+            self.log_message("Error deleting clip: " + error_text(e))
             raise
 
 
@@ -2418,7 +2620,7 @@ class AbletonMCP(ControlSurface):
             self.application().view.show_view("Arranger")
             return {"view": "Arranger"}
         except Exception as e:
-            self.log_message("Error switching to arrangement view: " + str(e))
+            self.log_message("Error switching to arrangement view: " + error_text(e))
             raise
 
 
@@ -2436,7 +2638,8 @@ class AbletonMCP(ControlSurface):
             track = self._song.tracks[track_index]
             clips = []
 
-            # track.arrangement_clips is available in Live 11 / 12
+            if not hasattr(track, "arrangement_clips"):
+                raise ValueError("Arrangement clips are unavailable on this host. Read Session clips instead.")
             for clip in track.arrangement_clips:
                 clips.append({
                     "name": clip.name,
@@ -2456,7 +2659,7 @@ class AbletonMCP(ControlSurface):
                 "clips": clips
             }
         except Exception as e:
-            self.log_message("Error getting arrangement clips: " + str(e))
+            self.log_message("Error getting arrangement clips: " + error_text(e))
             raise
 
     def _clear_notes_from_clip(self, track_index, clip_index):
@@ -2487,29 +2690,18 @@ class AbletonMCP(ControlSurface):
 
             self._checked_midi_clip_type_for_write(clip)
 
-            length = clip.length
-
-            # Count existing notes for the report (best-effort; never fatal).
-            cleared = 0
-            try:
-                getter = getattr(clip, "get_notes_extended", None)
-                if getter is not None:
-                    cleared = len(list(getter(0, 128, 0.0, length)))
-                else:
-                    cleared = len(list(clip.get_notes(0.0, 0, length, 128)))
-            except Exception:
-                cleared = 0
-
-            # Remove every note across the full pitch/time range. Prefer the
-            # modern API (Live 11+); fall back to the legacy signature. Argument
-            # order mirrors the get/remove _extended family:
-            #   remove_notes_extended(from_pitch, pitch_span, from_time, time_span)
-            # vs the legacy remove_notes(from_time, from_pitch, time_span, pitch_span).
+            start, span = _note_window(clip)
+            # A failed read is not an empty clip. Count before deleting.
+            getter = getattr(clip, "get_notes_extended", None)
             remover = getattr(clip, "remove_notes_extended", None)
-            if remover is not None:
-                remover(0, 128, 0.0, length)
+            if callable(getter) and callable(remover):
+                cleared = len(getter(0, 128, start, span))
+                remover(0, 128, start, span)
+            elif callable(getattr(clip, "get_notes", None)) and callable(getattr(clip, "remove_notes", None)):
+                cleared = len(clip.get_notes(start, 0, span, 128))
+                clip.remove_notes(start, 0, span, 128)
             else:
-                clip.remove_notes(0.0, 0, length, 128)
+                raise ValueError("This Live version cannot read and clear the clip's MIDI notes")
 
             return {
                 "track_index": track_index,
@@ -2518,7 +2710,7 @@ class AbletonMCP(ControlSurface):
                 "cleared_count": cleared,
             }
         except Exception as e:
-            self.log_message("Error clearing notes from clip: " + str(e))
+            self.log_message("Error clearing notes from clip: " + error_text(e))
             raise
 
 
@@ -2528,7 +2720,7 @@ class AbletonMCP(ControlSurface):
         Uses the real Live API:
           track.duplicate_clip_to_arrangement(clip, destination_time)
 
-        Available in Live 11 / 12.  destination_time is in beats from the
+        Also available in Live 9.7.7. destination_time is in beats from the
         start of the arrangement.
         """
         try:
@@ -2544,14 +2736,16 @@ class AbletonMCP(ControlSurface):
 
             if not clip_slot.has_clip:
                 raise Exception(
-                    "No clip in slot " + str(clip_index) +
-                    " on track " + str(track_index)
+                    "No clip in slot " + text_type(clip_index) +
+                    " on track " + text_type(track_index)
                 )
 
             clip = clip_slot.clip
 
-            # Duplicate to arrangement at the requested beat position
-            track.duplicate_clip_to_arrangement(clip, float(destination_time))
+            if not callable(getattr(track, "duplicate_clip_to_arrangement", None)):
+                raise ValueError("This Live version cannot copy to Arrangement. Drag the Session clip into Arrangement manually.")
+            destination_time = finite_number(destination_time, "destination_time", 0, 1e9)
+            track.duplicate_clip_to_arrangement(clip, destination_time)
 
             return {
                 "success": True,
@@ -2561,13 +2755,13 @@ class AbletonMCP(ControlSurface):
                 "destination_time": destination_time
             }
         except Exception as e:
-            self.log_message("Error duplicating clip to arrangement: " + str(e))
+            self.log_message("Error duplicating clip to arrangement: " + error_text(e))
             raise
 
     def _create_locator(self, name, time_val):
         """Move, toggle and discover on separate ticks; never toggle an existing cue."""
         target = finite_number(time_val, "time", 0, 1e9)
-        if not isinstance(name, str) or len(name) > 256:
+        if not isinstance(name, string_types) or len(name) > 256:
             raise ValueError("Locator name must be a string of at most 256 characters")
         song = self._song
         if song.is_playing:
@@ -2576,9 +2770,25 @@ class AbletonMCP(ControlSurface):
         existing = [cue for cue in song.cue_points if abs(cue.time - target) < 1e-3]
         if len(existing) > 1:
             raise ValueError("Multiple locators at this time")
+        def report(cue, created):
+            result = {"time": cue.time, "created": created, "success": True}
+            if name and cue.name != name:
+                # Live 9 exposes CuePoint.name for reading only. Keep the
+                # verified cue and report its actual label instead of toggling
+                # it off again or claiming a rename that did not happen.
+                try:
+                    cue.name = name
+                except (AttributeError, RuntimeError) as error:
+                    if not isinstance(error, AttributeError) and "can't set attribute" not in error_text(error):
+                        raise
+                if cue.name != name:
+                    result["warning"] = "Locator name is read-only here. Rename it in Arrangement."
+            result["name"] = cue.name
+            return result
         if existing:
-            apply_changes([(existing[0], "name", name)])
-            return {"success": True, "time": existing[0].time, "name": existing[0].name, "created": False}
+            return report(existing[0], False)
+        if not callable(getattr(song, "set_or_delete_cue", None)):
+            raise ValueError("Locator creation is unavailable. Use Set in Arrangement while stopped.")
         state = {"phase": "position", "cue": None, "toggled": False}
         before = list(song.cue_points)
         def cleanup(failed):
@@ -2614,9 +2824,7 @@ class AbletonMCP(ControlSurface):
                 return _WAIT_FOR_TICK
             if len(matches) != 1:
                 raise CommandFailure("ambiguous_target", "Cannot identify created locator")
-            cue = matches[0]
-            apply_changes([(cue, "name", name)])
-            return {"success": True, "time": cue.time, "name": cue.name, "created": True}
+            return report(matches[0], True)
         try:
             song.current_song_time = target
         except Exception:
@@ -2631,115 +2839,129 @@ class AbletonMCP(ControlSurface):
 
     # ── Browser implementations ───────────────────────────────────────────────
 
-    def _get_browser_item(self, uri, path):
-        """Get a browser item by URI or path"""
-        try:
-            # Access the application's browser instance instead of creating a new one
-            app = self.application()
-            if not app:
-                raise RuntimeError("Could not access Live application")
-                
-            result = {
-                "uri": uri,
-                "path": path,
-                "found": False
-            }
-            
-            # Try to find by URI first if provided
-            if uri:
-                item = self._find_browser_item_by_uri(app.browser, uri)
-                if item:
-                    result["found"] = True
-                    result["item"] = {
-                        "name": item.name,
-                        "is_folder": item.is_folder,
-                        "is_device": item.is_device,
-                        "is_loadable": item.is_loadable,
-                        "uri": item.uri
-                    }
-                    return result
-            
-            # If URI not provided or not found, try by path
-            if path:
-                # Parse the path and navigate to the specified item
-                path_parts = path.split("/")
-                
-                # Determine the root based on the first part
-                current_item = None
-                if path_parts[0].lower() == "instruments":
-                    current_item = app.browser.instruments
-                elif path_parts[0].lower() == "sounds":
-                    current_item = app.browser.sounds
-                elif path_parts[0].lower() == "drums":
-                    current_item = app.browser.drums
-                elif path_parts[0].lower() == "audio_effects":
-                    current_item = app.browser.audio_effects
-                elif path_parts[0].lower() == "midi_effects":
-                    current_item = app.browser.midi_effects
-                else:
-                    # Default to instruments if not specified
-                    current_item = app.browser.instruments
-                    # Don't skip the first part in this case
-                    path_parts = ["instruments"] + path_parts
-                
-                # Navigate through the path
-                for i in range(1, len(path_parts)):
-                    part = path_parts[i]
-                    if not part:  # Skip empty parts
-                        continue
-                    
-                    found = False
-                    for child in current_item.children:
-                        if child.name.lower() == part.lower():
-                            current_item = child
-                            found = True
-                            break
-                    
-                    if not found:
-                        result["error"] = "Path part '{0}' not found".format(part)
-                        return result
-                
-                # Found the item
-                result["found"] = True
-                result["item"] = {
-                    "name": current_item.name,
-                    "is_folder": current_item.is_folder,
-                    "is_device": current_item.is_device,
-                    "is_loadable": current_item.is_loadable,
-                    "uri": current_item.uri
-                }
-            
-            return result
-        except Exception as e:
-            self._log_command_error("Error getting browser item", e)
-            raise   
-    
-    
-    
-    def _load_instrument_or_effect(self, track_index, uri):
-        """Load an instrument or effect onto a track by its browser URI.
+    _BROWSER_CATEGORIES = ("instruments", "audio_effects", "midi_effects", "drums",
+                           "sounds", "plugins", "max_for_live", "packs",
+                           "user_library", "current_project", "clips", "samples")
 
-        The command dispatcher above calls this method, but it was never
-        defined — and "load_instrument_or_effect" was missing from the list of
-        main-thread commands as well, so the command fell through to the final
-        "Unknown command" branch. Loading a device is exactly what
-        _load_browser_item does, so delegate to it; the only difference is the
-        parameter name the MCP server uses ("uri" vs "item_uri").
-        """
+    def _browser_roots(self, category=None, browser=None):
+        if browser is None:
+            browser = getattr(self.application(), "browser", None)
+        if browser is None:
+            raise ValueError("Browser is not available in this Live version or is still loading")
+        if category is not None and category not in self._BROWSER_CATEGORIES:
+            raise ValueError("Unknown browser category. Use get_browser_tree to list categories")
+        roots, unavailable = [], []
+        for name in ((category,) if category else self._BROWSER_CATEGORIES):
+            try:
+                root = getattr(browser, name, None)
+            except (AttributeError, RuntimeError):
+                root = None
+            if root is None:
+                unavailable.append(name)
+            else:
+                roots.append((name, root))
+        return roots, unavailable
+
+    @staticmethod
+    def _browser_text(value):
+        if isinstance(value, bytes):
+            return value.decode("utf-8", "replace")
+        return text_type(value)
+
+    @staticmethod
+    def _browser_children(item):
+        # Live 9 exposes a lazy iterator. Avoid materializing whole sample
+        # libraries just to show the first page or look up a native device.
+        try:
+            source = getattr(item, "iter_children", None)
+            if source is not None:
+                return iter(source() if callable(source) else source)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+        return iter(getattr(item, "children", ()))
+
+    def _browser_record(self, item, path):
+        from collections import OrderedDict
+
+        uri = self._browser_text(getattr(item, "uri", None) or "")
+        if uri:
+            if not hasattr(self, "_uri_cache"):
+                self._uri_cache = OrderedDict()
+            cache = self._uri_cache
+            cache.pop(uri, None)
+            cache[uri] = item
+            if len(cache) > 256:
+                cache.popitem(last=False)
+        folder = getattr(item, "is_folder", None)
+        if folder is None:
+            folder = next(self._browser_children(item), None) is not None
+        return {"name": self._browser_text(item.name), "uri": uri or path,
+                "is_folder": bool(folder), "is_device": bool(getattr(item, "is_device", False)),
+                "is_loadable": bool(getattr(item, "is_loadable", False))}
+
+    def _browser_path(self, path):
+        if not isinstance(path, string_types) or not path or len(path) > 4096:
+            raise ValueError("Supply a browser path such as instruments/Operator")
+        parts = path.strip("/").split("/")
+        if len(parts) > 13 or "" in parts:
+            raise ValueError("Browser paths need a category and at most 12 nonempty subfolders")
+        category = parts[0].lower().replace(" ", "_")
+        roots, _ = self._browser_roots(category)
+        if not roots:
+            raise ValueError("Browser category unavailable in this Live installation: " + category)
+        current = roots[0][1]
+        remaining = 1024
+        for part in parts[1:]:
+            for child in self._browser_children(current):
+                remaining -= 1
+                if remaining < 0:
+                    raise ValueError("Browser path scan limit reached. Search and use the returned URI")
+                if self._browser_text(child.name).lower() == part.lower():
+                    current = child
+                    break
+            else:
+                raise ValueError("Browser path part '{0}' not found. List the parent folder first".format(part))
+        return current
+
+    def _get_browser_item(self, uri, path):
+        browser = getattr(self.application(), "browser", None)
+        item = self._find_browser_item_by_uri(browser, uri) if uri else None
+        if item is None and path:
+            item = self._browser_path(path)
+        result = {"uri": uri, "path": path, "found": item is not None}
+        if item is not None:
+            result["item"] = self._browser_record(item, path or uri)
+        return result
+
+    def _load_instrument_or_effect(self, track_index, uri):
         return self._load_browser_item(track_index, uri)
 
     def _load_browser_item(self, track_index, item_uri):
         strict_index(track_index, "track_index", len(self._song.tracks))
         track = self._song.tracks[track_index]
-        app = self.application()
-        item = self._find_browser_item_by_uri(app.browser, item_uri)
-        if item is None or not getattr(item, "is_loadable", False):
-            raise ValueError("Browser item is unavailable or not loadable")
+        browser = getattr(self.application(), "browser", None)
+        if not callable(getattr(browser, "load_item", None)):
+            raise ValueError("Browser loading is unavailable in this Live version or is still starting")
+        if getattr(browser, "hotswap_target", None) is not None:
+            raise ValueError("Exit Live's Hot-Swap mode before loading a device on a track")
+        item = self._find_browser_item_by_uri(browser, item_uri)
+        if item is None:
+            raise ValueError("Browser item unavailable. Search or list the folder and use the returned URI")
+        if not getattr(item, "is_loadable", False):
+            raise ValueError("Browser item is not loadable. List its presets and choose a loadable item")
         before = list(track.devices)
         if len(before) > 128:
             raise ValueError("Device chain exceeds completion-check bound")
         def fingerprint(devices):
-            return [tuple(float(p.value) for p in list(d.parameters)[:256]) for d in devices]
+            # Inserting a native device must change the chain. Automation on
+            # other devices is not evidence that the requested load worked.
+            if getattr(item, "is_device", False):
+                return None
+            # A preset load can update existing parameters in place. Bound
+            # parameter reads across the entire chain as well as per device.
+            from itertools import islice
+            return tuple(islice((float(p.value) for d in devices
+                                 for p in islice(d.parameters, 256)), 1024))
         old_values = fingerprint(before)
         view = self._song.view
         selected = view.selected_track
@@ -2747,18 +2969,25 @@ class AbletonMCP(ControlSurface):
             if same_live_object(view.selected_track, track):
                 view.selected_track = selected
         def step():
-            if not any(same_live_object(track, current) for current in self._song.tracks):
+            current_index = next((i for i, current in enumerate(self._song.tracks)
+                                  if same_live_object(track, current)), None)
+            if current_index is None:
                 raise CommandFailure("stale_target", "Load target disappeared")
             after = list(track.devices)
             changed = len(after) != len(before) or any(not same_live_object(a, b) for a, b in zip(after, before))
             if not changed and fingerprint(after) == old_values:
                 return _WAIT_FOR_TICK
-            return {"loaded": True, "settled": True, "item_name": item.name,
-                    "track_name": track.name, "uri": item_uri,
-                    "new_devices": [d.name for d in after if not any(same_live_object(d, old) for old in before)]}
+            new_indices = [i for i, d in enumerate(after)
+                           if not any(same_live_object(d, old) for old in before)]
+            return {"loaded": True, "settled": True, "item_name": self._browser_text(item.name),
+                    "track_name": self._browser_text(track.name), "track_index": current_index,
+                    "uri": item_uri, "device_indices": new_indices,
+                    "new_devices": [self._browser_text(after[i].name) for i in new_indices]}
         try:
             view.selected_track = track
-            app.browser.load_item(item)
+            if not same_live_object(view.selected_track, track):
+                raise ValueError("Could not select target track for browser load")
+            browser.load_item(item)
         except Exception:
             cleanup(True)
             raise
@@ -2784,7 +3013,7 @@ class AbletonMCP(ControlSurface):
 
     def _order_roots_by_uri(self, roots, uri):
         """Reorder ``roots`` so the URI's likely root is walked first."""
-        if not isinstance(uri, (bytes, str)) or not uri:
+        if not isinstance(uri, string_types) or not uri:
             return roots
         lowered = uri.lower()
         for attr, markers in self._URI_ROOT_HINTS:
@@ -2794,70 +3023,37 @@ class AbletonMCP(ControlSurface):
                 return head + tail
         return roots
 
-    def _find_browser_item_by_uri(self, browser_or_item, uri, max_depth=10, current_depth=0):
-        """Find a browser item by its URI.
+    def _find_browser_item_by_uri(self, browser, uri):
+        if not isinstance(uri, string_types) or not uri.strip() or len(uri) > 4096:
+            raise ValueError("Specify a browser URI or path such as instruments/Operator")
+        if uri.split("/", 1)[0].lower().replace(" ", "_") in self._BROWSER_CATEGORIES:
+            return self._browser_path(uri)
 
-        Top-level lookups are memoised on ``self._uri_cache`` so repeated
-        loads of the same URI don't re-walk the entire browser tree.
-        """
-        if current_depth == 0:
-            cache = getattr(self, '_uri_cache', None)
-            if cache is None:
-                self._uri_cache = cache = {}
-            if uri in cache:
-                return cache[uri]
-            result = self._walk_browser_for_uri(browser_or_item, uri, max_depth, 0)
-            if result is not None:
-                cache[uri] = result
-            return result
-        return self._walk_browser_for_uri(browser_or_item, uri, max_depth, current_depth)
-
-    def _walk_browser_for_uri(self, browser_or_item, uri, max_depth, current_depth):
-        """Recursive walk used by :py:meth:`_find_browser_item_by_uri`."""
-        try:
-            # Check if this is the item we're looking for
-            if hasattr(browser_or_item, 'uri') and browser_or_item.uri == uri:
-                return browser_or_item
-
-            # Stop recursion if we've reached max depth
-            if current_depth >= max_depth:
-                return None
-
-            # Check if this is a browser with root categories
-            if hasattr(browser_or_item, 'instruments'):
-                roots = [
-                    ('instruments', browser_or_item.instruments),
-                    ('sounds', browser_or_item.sounds),
-                    ('drums', browser_or_item.drums),
-                    ('audio_effects', browser_or_item.audio_effects),
-                    ('midi_effects', browser_or_item.midi_effects),
-                ]
-                for extra_attr in ('plugins', 'max_for_live', 'user_library', 'packs', 'samples'):
-                    if hasattr(browser_or_item, extra_attr):
-                        try:
-                            roots.append((extra_attr, getattr(browser_or_item, extra_attr)))
-                        except (AttributeError, RuntimeError) as e:
-                            self.log_message("Could not access browser.{0}: {1}".format(extra_attr, str(e)))
-
-                for _attr, category in self._order_roots_by_uri(roots, uri):
-                    item = self._find_browser_item_by_uri(category, uri, max_depth, current_depth + 1)
-                    if item:
+        # Search and paginated listings cache what they actually returned.
+        # Validate the native handle again after a browser refresh.
+        cached = getattr(self, "_uri_cache", {}).get(uri)
+        if cached is not None:
+            try:
+                if self._browser_text(cached.uri) == uri:
+                    return cached
+            except (AttributeError, RuntimeError):
+                pass
+        # Direct native URIs still work without a prior query. Never recurse
+        # through a user's entire library in a single display callback.
+        roots, _ = self._browser_roots(browser=browser)
+        remaining = 256
+        for _, root in self._order_roots_by_uri(roots, uri):
+            try:
+                for item in self._browser_children(root):
+                    if self._browser_text(getattr(item, "uri", "") or "") == uri:
                         return item
+                    remaining -= 1
+                    if not remaining:
+                        return None
+            except (AttributeError, RuntimeError):
+                continue
+        return None
 
-                return None
-
-            # Check if this item has children
-            if hasattr(browser_or_item, 'children') and browser_or_item.children:
-                for child in browser_or_item.children:
-                    item = self._find_browser_item_by_uri(child, uri, max_depth, current_depth + 1)
-                    if item:
-                        return item
-
-            return None
-        except Exception as e:
-            self.log_message("Error finding browser item by URI: {0}".format(str(e)))
-            return None
-    
     # Helper methods
 
     def _find_blend_parameter(self, device):
@@ -2973,7 +3169,7 @@ class AbletonMCP(ControlSurface):
                     skipped.append({
                         "device": nested.name,
                         "parameter": blend_name,
-                        "reason": str(e),
+                        "reason": error_text(e),
                     })
 
         return {
@@ -2988,12 +3184,16 @@ class AbletonMCP(ControlSurface):
     def _get_device_type(self, device):
         """Get the type of a device"""
         try:
-            # Simple heuristic - in a real implementation you'd look at the device class
-            if device.can_have_drum_pads:
+            if getattr(device, "can_have_drum_pads", False):
                 return "drum_machine"
-            elif device.can_have_chains:
+            if getattr(device, "can_have_chains", False):
                 return "rack"
-            elif "instrument" in device.class_display_name.lower():
+            if hasattr(device, "type"):
+                import Live
+                for kind in ("instrument", "audio_effect", "midi_effect"):
+                    if device.type == getattr(Live.Device.DeviceType, kind, None):
+                        return kind
+            if "instrument" in getattr(device, "class_display_name", "").lower():
                 return "instrument"
             elif "audio_effect" in device.class_name.lower():
                 return "audio_effect"
@@ -3033,7 +3233,7 @@ class AbletonMCP(ControlSurface):
                 getattr(obj, add_name)(callback)
                 return True
         except Exception as e:
-            self.log_message("add listener %s failed: %s" % (add_name, str(e)))
+            self.log_message("add listener %s failed: %s" % (add_name, error_text(e)))
         return False
 
     def _safe_remove_listener(self, obj, remove_name, callback):
@@ -3090,7 +3290,7 @@ class AbletonMCP(ControlSurface):
             try:
                 self._rebind_track_listeners()
             except Exception as e:
-                self.log_message("rebind track listeners failed: " + str(e))
+                self.log_message("rebind track listeners failed: " + error_text(e))
 
         self._safe_add_listener(song, "add_tempo_listener", on_tempo)
         self._safe_add_listener(song, "add_signature_numerator_listener", on_sig_num)
@@ -3179,7 +3379,7 @@ class AbletonMCP(ControlSurface):
                 if self._safe_add_listener(mixer.panning, "add_value_listener", pan_cb):
                     bindings.append(("add_value_listener", pan_cb))
             except Exception as e:
-                self.log_message("mixer listeners failed on track %d: %s" % (track_index, str(e)))
+                self.log_message("mixer listeners failed on track %d: %s" % (track_index, error_text(e)))
 
             try:
                 for clip_index, slot in enumerate(track.clip_slots):
@@ -3209,7 +3409,7 @@ class AbletonMCP(ControlSurface):
                     if slot.has_clip:
                         self._bind_clip_listeners(track_index, clip_index, bindings)
             except Exception as e:
-                self.log_message("clip slot listeners failed on track %d: %s" % (track_index, str(e)))
+                self.log_message("clip slot listeners failed on track %d: %s" % (track_index, error_text(e)))
 
             self._passive_track_bindings.append((track, bindings))
 
@@ -3267,7 +3467,7 @@ class AbletonMCP(ControlSurface):
         except Exception as e:
             self.log_message(
                 "bind clip listeners %d/%d failed: %s"
-                % (track_index, clip_index, str(e))
+                % (track_index, clip_index, error_text(e))
             )
 
     # ── Dataset / state snapshot helpers ──────────────────────────────────────
@@ -3349,7 +3549,7 @@ class AbletonMCP(ControlSurface):
         except Exception as e:
             return {
                 "midi_clip_type": None,
-                "midi_clip_type_error": str(e),
+                "midi_clip_type_error": error_text(e),
                 "notes_may_not_match_ui": True,
             }
         return {
@@ -3358,15 +3558,16 @@ class AbletonMCP(ControlSurface):
         }
 
 
-    def _notes_from_clip(self, clip):
+    def _notes_from_clip(self, clip, strict=False):
         """Extract MIDI notes from a clip (incl. MPE/expression when available)."""
         notes = []
         if not clip or not getattr(clip, "is_midi_clip", False):
             return notes
 
-        if hasattr(clip, "get_notes_extended"):
+        if callable(getattr(clip, "get_notes_extended", None)):
             try:
-                raw = clip.get_notes_extended(0, 128, 0.0, float(clip.length) + 1.0)
+                start, span = _note_window(clip)
+                raw = clip.get_notes_extended(0, 128, start, span)
                 for n in raw:
                     entry = {
                         "pitch": int(getattr(n, "pitch", 0)),
@@ -3395,11 +3596,15 @@ class AbletonMCP(ControlSurface):
                     notes.append(entry)
                 return notes
             except Exception as e:
-                self.log_message("get_notes_extended failed, falling back: " + str(e))
+                if strict and not callable(getattr(clip, "get_notes", None)):
+                    raise
+                notes = []
+                self.log_message("get_notes_extended failed, falling back: " + error_text(e))
 
-        if hasattr(clip, "get_notes"):
+        if callable(getattr(clip, "get_notes", None)):
             try:
-                raw = clip.get_notes(0.0, 0, float(clip.length) + 1.0, 128)
+                start, span = _note_window(clip)
+                raw = clip.get_notes(start, 0, span, 128)
                 for n in raw:
                     notes.append({
                         "pitch": int(n[0]),
@@ -3409,7 +3614,11 @@ class AbletonMCP(ControlSurface):
                         "mute": bool(n[4]) if len(n) > 4 else False,
                     })
             except Exception as e:
-                self.log_message("get_notes failed: " + str(e))
+                if strict:
+                    raise
+                self.log_message("get_notes failed: " + error_text(e))
+        elif strict:
+            raise ValueError("This Live version cannot read notes from this clip")
         return notes
 
     def _warp_markers_from_clip(self, clip):
@@ -3426,7 +3635,7 @@ class AbletonMCP(ControlSurface):
                     ),
                 })
         except Exception as e:
-            self.log_message("warp_markers read failed: " + str(e))
+            self.log_message("warp_markers read failed: " + error_text(e))
         return markers
 
     def _automated_params_for_device(self, device):
@@ -3480,7 +3689,7 @@ class AbletonMCP(ControlSurface):
                             "is_quantized": bool(getattr(param, "is_quantized", False)),
                         }
                         if hasattr(param, "value_string"):
-                            entry["value_string"] = str(param.value_string)
+                            entry["value_string"] = text_type(param.value_string)
                         if hasattr(param, "automation_state"):
                             try:
                                 entry["automation_state"] = int(param.automation_state)
@@ -3490,7 +3699,7 @@ class AbletonMCP(ControlSurface):
                     except Exception:
                         continue
             except Exception as e:
-                self.log_message("Error reading device parameters: " + str(e))
+                self.log_message("Error reading device parameters: " + error_text(e))
             info["parameters"] = params
 
         # Devices inside a rack carry the actual sound design — a drum rack's
@@ -3518,7 +3727,7 @@ class AbletonMCP(ControlSurface):
                     entry = {
                         "index": chain_index,
                         "kind": kind,
-                        "chain_name": self._safe_attr(chain, "name", str, ""),
+                        "chain_name": self._safe_attr(chain, "name", text_type, ""),
                         "mute": bool(self._safe_attr(chain, "mute", bool, False)),
                         "solo": bool(self._safe_attr(chain, "solo", bool, False)),
                     }
@@ -3547,11 +3756,11 @@ class AbletonMCP(ControlSurface):
                                 )
                             )
                     except Exception as e:
-                        self.log_message("Error reading chain devices: " + str(e))
+                        self.log_message("Error reading chain devices: " + error_text(e))
                     entry["devices"] = nested
                     chains.append(entry)
         except Exception as e:
-            self.log_message("Error serializing rack chains: " + str(e))
+            self.log_message("Error serializing rack chains: " + error_text(e))
         return chains
 
     def _serialize_clip_common(self, clip):
@@ -3567,7 +3776,7 @@ class AbletonMCP(ControlSurface):
             "launch_mode": self._safe_attr(clip, "launch_mode", int, None),
         }
         for attr in ("file_path", "file_path_relative"):
-            path = self._safe_attr(clip, attr, str, None)
+            path = self._safe_attr(clip, attr, text_type, None)
             if path:
                 info["file_path"] = path
                 break
@@ -3623,7 +3832,7 @@ class AbletonMCP(ControlSurface):
                 sends.append({
                     "index": i,
                     "value": float(send.value),
-                    "name": str(getattr(send, "name", "Send %d" % i)),
+                    "name": text_type(getattr(send, "name", "Send %d" % i)),
                 })
         except Exception:
             pass
@@ -3635,12 +3844,12 @@ class AbletonMCP(ControlSurface):
             for i, scene in enumerate(self._song.scenes):
                 scenes.append({
                     "index": i,
-                    "name": str(scene.name),
+                    "name": text_type(scene.name),
                     "tempo": self._safe_attr(scene, "tempo", float, None),
                     "is_triggered": bool(self._safe_attr(scene, "is_triggered", bool, False)),
                 })
         except Exception as e:
-            self.log_message("scenes serialize failed: " + str(e))
+            self.log_message("scenes serialize failed: " + error_text(e))
         return scenes
 
     def _serialize_cue_points(self):
@@ -3648,11 +3857,11 @@ class AbletonMCP(ControlSurface):
         try:
             for cue in self._song.cue_points:
                 cues.append({
-                    "name": str(getattr(cue, "name", "")),
+                    "name": text_type(getattr(cue, "name", "")),
                     "time": float(getattr(cue, "time", 0.0)),
                 })
         except Exception as e:
-            self.log_message("cue_points serialize failed: " + str(e))
+            self.log_message("cue_points serialize failed: " + error_text(e))
         return cues
 
     def _serialize_return_tracks(self, include_params=True):
@@ -3675,7 +3884,7 @@ class AbletonMCP(ControlSurface):
                 })
                 returns[-1].update(self._output_meters(track))
         except Exception as e:
-            self.log_message("return_tracks serialize failed: " + str(e))
+            self.log_message("return_tracks serialize failed: " + error_text(e))
         return returns
 
     def _serialize_master_track(self, include_params=True):
@@ -3695,7 +3904,7 @@ class AbletonMCP(ControlSurface):
             result.update(self._output_meters(track))
             return result
         except Exception as e:
-            self.log_message("master_track serialize failed: " + str(e))
+            self.log_message("master_track serialize failed: " + error_text(e))
             return None
 
     def _get_clip_notes(self, track_index, clip_index):
@@ -3711,7 +3920,7 @@ class AbletonMCP(ControlSurface):
             clip = slot.clip
             if not getattr(clip, "is_midi_clip", False):
                 raise Exception("Clip is not a MIDI clip")
-            notes = self._notes_from_clip(clip)
+            notes = self._notes_from_clip(clip, strict=True)
             result = {
                 "track_index": track_index,
                 "clip_index": clip_index,
@@ -3723,7 +3932,7 @@ class AbletonMCP(ControlSurface):
             result.update(self._clip_type_info(clip))
             return result
         except Exception as e:
-            self.log_message("Error getting clip notes: " + str(e))
+            self.log_message("Error getting clip notes: " + error_text(e))
             raise
 
 
@@ -3740,7 +3949,7 @@ class AbletonMCP(ControlSurface):
                 "device": self._serialize_device(device, device_index, include_params=True),
             }
         except Exception as e:
-            self.log_message("Error getting device parameters: " + str(e))
+            self.log_message("Error getting device parameters: " + error_text(e))
             raise
 
     def _get_session_snapshot(self, include_notes=True, include_params=True):
@@ -3781,7 +3990,7 @@ class AbletonMCP(ControlSurface):
                 except Exception as e:
                     self.log_message(
                         "arrangement_clips unavailable on track %d: %s"
-                        % (track_index, str(e))
+                        % (track_index, error_text(e))
                     )
 
                 tracks.append({
@@ -3817,7 +4026,7 @@ class AbletonMCP(ControlSurface):
                 "include_params": bool(include_params),
             }
         except Exception as e:
-            self.log_message("Error getting session snapshot: " + str(e))
+            self.log_message("Error getting session snapshot: " + error_text(e))
             raise
 
     def _set_device_parameter(self, track_index, device_index, parameter_index, value):
@@ -3847,274 +4056,57 @@ class AbletonMCP(ControlSurface):
                 "max": float(param.max),
             }
         except Exception as e:
-            self.log_message("Error setting device parameter: " + str(e))
+            self.log_message("Error setting device parameter: " + error_text(e))
             raise
 
     def get_browser_tree(self, category_type="all"):
-        """
-        Get a simplified tree of browser categories.
-        
-        Args:
-            category_type: Type of categories to get ('all', 'instruments', 'sounds', etc.)
-            
-        Returns:
-            Dictionary with the browser tree structure
-        """
-        try:
-            # Access the application's browser instance instead of creating a new one
-            app = self.application()
-            if not app:
-                raise RuntimeError("Could not access Live application")
-                
-            # Check if browser is available
-            if not hasattr(app, 'browser') or app.browser is None:
-                raise RuntimeError("Browser is not available in the Live application")
-            
-            # Log available browser attributes to help diagnose issues
-            browser_attrs = [attr for attr in dir(app.browser) if not attr.startswith('_')]
-            self.log_message("Available browser attributes: {0}".format(browser_attrs))
-            
-            result = {
-                "type": category_type,
-                "categories": [],
-                "available_categories": browser_attrs
-            }
-            
-            # The full browser is far too large to serialise, so descend one
-            # level and mark anything deeper with has_more. The MCP server
-            # renders that as "[...]" and get_browser_items_at_path walks on
-            # from there.
-            max_depth = 1
-            max_children = 64
-            folder_count = [0]
+        # A shallow preview keeps overview requests small. Open a folder with
+        # get_browser_items_at_path to page through its remaining entries.
+        category = None if category_type == "all" else category_type
+        roots, _ = self._browser_roots(category)
+        result = {"type": category_type, "available_categories": [key for key, _ in roots],
+                  "categories": [], "total_folders": 0}
+        for key, root in roots:
+            try:
+                page = self._browser_page(root, key, 0, 64 if category else 8)
+            except (AttributeError, RuntimeError):
+                if category:
+                    raise ValueError("Browser content unavailable. Wait for Live to finish indexing")
+                continue
+            children = page.pop("items")
+            page["children"] = children
+            page["name"] = key.replace("_", " ").title()
+            if page["next_offset"] is not None:
+                page["has_more"] = True
+            if children:
+                result["total_folders"] += 1
+            for child in children:
+                if child["is_folder"]:
+                    child["has_more"] = True
+                    result["total_folders"] += 1
+            result["categories"].append(page)
+        return result
 
-            def process_item(item, depth=0):
-                if not item:
-                    return None
+    def get_browser_items_at_path(self, path, offset=0, limit=20):
+        offset = strict_index(offset, "offset")
+        limit = strict_index(limit, "limit")
+        if not 1 <= limit <= 100 or offset > 4096:
+            raise ValueError("Browser limit must be 1..100 and offset 0..4096. Narrow the folder or use search_browser")
+        return self._browser_page(self._browser_path(path), path, offset, limit)
 
-                children = getattr(item, 'children', None) or []
-                is_folder = bool(children)
-                if is_folder:
-                    folder_count[0] += 1
+    def _browser_page(self, item, path, offset, limit):
+        from itertools import islice
 
-                node = {
-                    "name": item.name if hasattr(item, 'name') else "Unknown",
-                    "is_folder": is_folder,
-                    "is_device": hasattr(item, 'is_device') and item.is_device,
-                    "is_loadable": hasattr(item, 'is_loadable') and item.is_loadable,
-                    "uri": item.uri if hasattr(item, 'uri') else None,
-                    "children": []
-                }
-
-                if is_folder and depth >= max_depth:
-                    node["has_more"] = True
-                    return node
-
-                for child in children[:max_children]:
-                    try:
-                        processed = process_item(child, depth + 1)
-                    except Exception as e:
-                        self.log_message("Error processing browser child: {0}".format(str(e)))
-                        continue
-                    if processed:
-                        node["children"].append(processed)
-                if len(children) > max_children:
-                    node["has_more"] = True
-
-                return node
-
-            # Process based on category type and available attributes
-            if (category_type == "all" or category_type == "instruments") and hasattr(app.browser, 'instruments'):
-                try:
-                    instruments = process_item(app.browser.instruments)
-                    if instruments:
-                        instruments["name"] = "Instruments"  # Ensure consistent naming
-                        result["categories"].append(instruments)
-                except Exception as e:
-                    self.log_message("Error processing instruments: {0}".format(str(e)))
-            
-            if (category_type == "all" or category_type == "sounds") and hasattr(app.browser, 'sounds'):
-                try:
-                    sounds = process_item(app.browser.sounds)
-                    if sounds:
-                        sounds["name"] = "Sounds"  # Ensure consistent naming
-                        result["categories"].append(sounds)
-                except Exception as e:
-                    self.log_message("Error processing sounds: {0}".format(str(e)))
-            
-            if (category_type == "all" or category_type == "drums") and hasattr(app.browser, 'drums'):
-                try:
-                    drums = process_item(app.browser.drums)
-                    if drums:
-                        drums["name"] = "Drums"  # Ensure consistent naming
-                        result["categories"].append(drums)
-                except Exception as e:
-                    self.log_message("Error processing drums: {0}".format(str(e)))
-            
-            if (category_type == "all" or category_type == "audio_effects") and hasattr(app.browser, 'audio_effects'):
-                try:
-                    audio_effects = process_item(app.browser.audio_effects)
-                    if audio_effects:
-                        audio_effects["name"] = "Audio Effects"  # Ensure consistent naming
-                        result["categories"].append(audio_effects)
-                except Exception as e:
-                    self.log_message("Error processing audio_effects: {0}".format(str(e)))
-            
-            if (category_type == "all" or category_type == "midi_effects") and hasattr(app.browser, 'midi_effects'):
-                try:
-                    midi_effects = process_item(app.browser.midi_effects)
-                    if midi_effects:
-                        midi_effects["name"] = "MIDI Effects"
-                        result["categories"].append(midi_effects)
-                except Exception as e:
-                    self.log_message("Error processing midi_effects: {0}".format(str(e)))
-            
-            # Try to process other potentially available categories
-            for attr in browser_attrs:
-                if attr not in ['instruments', 'sounds', 'drums', 'audio_effects', 'midi_effects'] and \
-                   (category_type == "all" or category_type == attr):
-                    try:
-                        item = getattr(app.browser, attr)
-                        if hasattr(item, 'children') or hasattr(item, 'name'):
-                            category = process_item(item)
-                            if category:
-                                category["name"] = attr.capitalize()
-                                result["categories"].append(category)
-                    except Exception as e:
-                        self.log_message("Error processing {0}: {1}".format(attr, str(e)))
-            
-            # The MCP server reports this back to the caller; without it the
-            # header always claimed zero folders.
-            result["total_folders"] = folder_count[0]
-
-            self.log_message("Browser tree generated for {0} with {1} root categories".format(
-                category_type, len(result['categories'])))
-            return result
-            
-        except Exception as e:
-            self._log_command_error("Error getting browser tree", e)
-            raise
-    
-    def get_browser_items_at_path(self, path):
-        """
-        Get browser items at a specific path.
-        
-        Args:
-            path: Path in the format "category/folder/subfolder"
-                 where category is one of: instruments, sounds, drums, audio_effects, midi_effects
-                 or any other available browser category
-                 
-        Returns:
-            Dictionary with items at the specified path
-        """
-        try:
-            # Access the application's browser instance instead of creating a new one
-            app = self.application()
-            if not app:
-                raise RuntimeError("Could not access Live application")
-                
-            # Check if browser is available
-            if not hasattr(app, 'browser') or app.browser is None:
-                raise RuntimeError("Browser is not available in the Live application")
-            
-            # Log available browser attributes to help diagnose issues
-            browser_attrs = [attr for attr in dir(app.browser) if not attr.startswith('_')]
-            self.log_message("Available browser attributes: {0}".format(browser_attrs))
-                
-            # Parse the path
-            path_parts = path.split("/")
-            if not path_parts:
-                raise ValueError("Invalid path")
-            
-            # Determine the root category
-            root_category = path_parts[0].lower()
-            current_item = None
-            
-            # Check standard categories first
-            if root_category == "instruments" and hasattr(app.browser, 'instruments'):
-                current_item = app.browser.instruments
-            elif root_category == "sounds" and hasattr(app.browser, 'sounds'):
-                current_item = app.browser.sounds
-            elif root_category == "drums" and hasattr(app.browser, 'drums'):
-                current_item = app.browser.drums
-            elif root_category == "audio_effects" and hasattr(app.browser, 'audio_effects'):
-                current_item = app.browser.audio_effects
-            elif root_category == "midi_effects" and hasattr(app.browser, 'midi_effects'):
-                current_item = app.browser.midi_effects
-            else:
-                # Try to find the category in other browser attributes
-                found = False
-                for attr in browser_attrs:
-                    if attr.lower() == root_category:
-                        try:
-                            current_item = getattr(app.browser, attr)
-                            found = True
-                            break
-                        except Exception as e:
-                            self.log_message("Error accessing browser attribute {0}: {1}".format(attr, str(e)))
-                
-                if not found:
-                    # If we still haven't found the category, return available categories
-                    return {
-                        "path": path,
-                        "error": "Unknown or unavailable category: {0}".format(root_category),
-                        "available_categories": browser_attrs,
-                        "items": []
-                    }
-            
-            # Navigate through the path
-            for i in range(1, len(path_parts)):
-                part = path_parts[i]
-                if not part:  # Skip empty parts
-                    continue
-                
-                if not hasattr(current_item, 'children'):
-                    return {
-                        "path": path,
-                        "error": "Item at '{0}' has no children".format('/'.join(path_parts[:i])),
-                        "items": []
-                    }
-                
-                found = False
-                for child in current_item.children:
-                    if hasattr(child, 'name') and child.name.lower() == part.lower():
-                        current_item = child
-                        found = True
-                        break
-                
-                if not found:
-                    return {
-                        "path": path,
-                        "error": "Path part '{0}' not found".format(part),
-                        "items": []
-                    }
-            
-            # Get items at the current path
-            items = []
-            if hasattr(current_item, 'children'):
-                for child in current_item.children:
-                    item_info = {
-                        "name": child.name if hasattr(child, 'name') else "Unknown",
-                        "is_folder": hasattr(child, 'children') and bool(child.children),
-                        "is_device": hasattr(child, 'is_device') and child.is_device,
-                        "is_loadable": hasattr(child, 'is_loadable') and child.is_loadable,
-                        "uri": child.uri if hasattr(child, 'uri') else None
-                    }
-                    items.append(item_info)
-            
-            result = {
-                "path": path,
-                "name": current_item.name if hasattr(current_item, 'name') else "Unknown",
-                "uri": current_item.uri if hasattr(current_item, 'uri') else None,
-                "is_folder": hasattr(current_item, 'children') and bool(current_item.children),
-                "is_device": hasattr(current_item, 'is_device') and current_item.is_device,
-                "is_loadable": hasattr(current_item, 'is_loadable') and current_item.is_loadable,
-                "items": items
-            }
-            
-            self.log_message("Retrieved {0} items at path: {1}".format(len(items), path))
-            return result
-            
-        except Exception as e:
-            self._log_command_error("Error getting browser items at path", e)
-            raise
+        page = self._browser_record(item, path)
+        page.update({"path": path, "items": [], "next_offset": None})
+        for child in islice(self._browser_children(item), offset, offset + limit + 1):
+            if len(page["items"]) == limit:
+                if offset + limit <= 4096:
+                    page["next_offset"] = offset + limit
+                else:
+                    page["truncated"] = True
+                    page["reason"] = "Offset limit reached. Narrow the folder or use search_browser"
+                break
+            child_path = path.rstrip("/") + "/" + self._browser_text(child.name)
+            page["items"].append(self._browser_record(child, child_path))
+        return page

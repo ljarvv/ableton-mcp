@@ -29,3 +29,13 @@ def test_seek_range_and_playback_gate(setup):
     inst._song.is_playing=True
     with pytest.raises(ValueError):inst._set_current_song_time(16)
     assert inst._song.current_song_time==0
+
+
+def test_back_to_arrangement_is_capability_checked_and_verified(setup):
+    rs, inst = setup
+    with pytest.raises(ValueError, match="Back to Arrangement"):
+        inst._cmd_back_to_arrangement({})
+    inst._song.back_to_arranger = True
+    op = inst._cmd_back_to_arrangement({})
+    assert op.poll() == {"arrangement_active": True}
+    assert not inst._song.back_to_arranger

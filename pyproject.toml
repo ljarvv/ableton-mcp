@@ -1,6 +1,6 @@
 [project]
-name = "ableton-mcp"
-version = "1.5.0"
+name = "ableton-mcp-live9"
+version = "1.5.0+live9.1"
 description = "Ableton Live integration through the Model Context Protocol"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,16 +14,17 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "mcp[cli]>=1.9.0,<2.0.0",
-    "supabase>=2.0.0",
+    "mcp>=1.9.0,<2.0.0",
 ]
 
 [project.optional-dependencies]
+recording = ["supabase>=2.0.0"]
 audio = ["numpy>=1.24"]
 analysis = ["numpy>=1.24", "scipy>=1.10", "soundfile>=0.12"]
 
 [project.scripts]
-ableton-mcp = "MCP_Server.server:main"
+ableton-mcp = "MCP_Server.live9:main"
+ableton-mcp-full = "MCP_Server.server:main"
 ableton-mcp-install-script = "MCP_Server.remote_script_install:main"
 
 [build-system]
@@ -31,13 +32,9 @@ requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["MCP_Server.ears", "MCP_Server", "MCP_Server.dataset", "MCP_Server.bundled_ableton_remote_script"]
-# MANIFEST.in governs the sdist; this governs the wheel. Both are needed.
+packages = ["MCP_Server.ears", "MCP_Server", "MCP_Server.dataset", "AbletonMCP_Remote_Script"]
 exclude-package-data = { "MCP_Server" = ["config.py"] }
 
-[tool.setuptools.package-data]
-"MCP_Server.bundled_ableton_remote_script" = ["AbletonMCP_init.py"]
-
 [project.urls]
-"Homepage" = "https://github.com/ahujasid/ableton-mcp"
-"Bug Tracker" = "https://github.com/ahujasid/ableton-mcp/issues"
+"Homepage" = "https://github.com/ljarvv/ableton-mcp"
+"Bug Tracker" = "https://github.com/ljarvv/ableton-mcp/issues"

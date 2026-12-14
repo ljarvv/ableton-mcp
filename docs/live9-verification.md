@@ -1,6 +1,14 @@
 # Live 9 verification
 
-## Real application checks
+## Expanded profile 1.10.0-live9
+
+The 36-tool profile passed **475 automated tests** on Windows, including the optional audio suites. A Python 2.7.18 loopback test with a simulated host covered a busy port, split UTF-8, coalesced commands, note tuples and shutdown. Codex Desktop called the updated tools on a saved Live 9 file and on an isolated simulated host. The running older Control Surface had failed to bind its port during a Set change. The updated listener still needs a real Set-switch test. See the [production audit](production-audit.md) for the checks to repeat.
+
+Using the same SDK 1.30.0 catalog measurement and `o200k_base`, the expanded catalog costs **5,455 tokens** across 36 tools, up from 2,004 for the first 19 and about 55% below the 12,187-token upstream catalog. The new parameter response includes edit IDs and automation state, so its cost differs from the historical table below.
+
+On a simulated track and slot at index 0, a 16-beat pattern with lanes `{"36":"X...x...","38":"....X..g","42":"xgxx"}` produced 96 notes. The preview arguments, preview response, commit arguments and confirmation totaled **255 tokens** (38 + 145 + 53 + 19). Sending just the same 96 explicit four-field note rows and target took **1,167 tokens**. Both measurements use compact JSON and exclude MCP framing.
+
+## Previous real application checks with 1.9.2-live9
 
 The Windows executable and the Control Surface both identified **Live 9 Suite 9.7.7**. The executable was 64-bit and the running script reported **Python 2.7.12**. The external Python 3.12.16 environment used the locked MCP SDK 1.29.0. The checks used disposable Sets in Session and Arrangement on Windows 10 Pro. No personal music files are required.
 
@@ -17,7 +25,7 @@ The Windows executable and the Control Surface both identified **Live 9 Suite 9.
 
 Only this Live version and the tested stock devices are verified. Third-party plug-ins, very large projects, alternate audio drivers and the optional full profile need their own checks. The native installation is the supported path here. A container has its own loopback interface and the Docker build was not tested.
 
-## Payload sizes
+## Previous payload sizes with 1.9.2-live9
 
 Measured with tiktoken 0.14.0 and `o200k_base`. Numbers are tokens, not estimated from bytes. The example Set had six tracks, a 16-note clip and Operator. The tool catalogs were measured with the same SDK (1.30.0 in the development environment) using compact JSON arrays of MCP tool definitions with null fields excluded. The original catalog came from upstream commit `b13266a`.
 

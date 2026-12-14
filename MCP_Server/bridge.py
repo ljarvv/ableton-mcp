@@ -119,6 +119,8 @@ class AbletonConnection:
             "create_midi_track", "create_audio_track", "set_track_name",
             "edit_structure", "modify_notes", "set_track_mixer", "load_browser_item",
             "set_device_parameter_value", "set_song_settings", "stop_all_clips",
+            "set_track_routing", "fire_scene", "preview_browser", "edit_simpler",
+            "set_device_patch", "set_plugin_preset", "write_clip_automation",
             "create_clip", "create_audio_clip", "add_notes_to_clip", "set_clip_name",
             "delete_clip",
             "clear_notes_from_clip",

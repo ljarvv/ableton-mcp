@@ -19,7 +19,7 @@ from pathlib import Path
 logger = logging.getLogger("ableton-mcp-remote-script")
 
 # Must match SCRIPT_VERSION in AbletonMCP_Remote_Script/__init__.py
-EXPECTED_REMOTE_SCRIPT_VERSION = "1.9.2-live9"
+EXPECTED_REMOTE_SCRIPT_VERSION = "1.10.0-live9"
 REMOTE_SCRIPT_FOLDER_NAME = "AbletonMCP"
 
 

@@ -1,6 +1,6 @@
 """Ableton Live integration through the Model Context Protocol."""
 
-__version__ = "1.5.0+live9.1"
+__version__ = "1.5.0+live9.2"
 
 
 def __getattr__(name):

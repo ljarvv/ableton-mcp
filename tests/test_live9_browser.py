@@ -132,3 +132,61 @@ def test_native_device_needs_chain_change_not_parameter_motion():
     result = op.poll()
     op.close()
     assert result["device_indices"] == [1]
+
+
+def test_preset_parameter_motion_removal_and_reorder_cannot_confirm_load():
+    rs = _load_script_module()
+    item = NS(name="Echo.adv", is_loadable=True, is_device=False)
+    inst, browser = host(rs, audio_effects=NS(children=[item]))
+    track = inst._song.tracks[0]
+    selected = inst._song.view.selected_track
+    automated = NS(value=.2)
+    track.devices = [NS(name="Utility", parameters=[automated]), NS(name="EQ", parameters=[])]
+    browser.load_item = lambda item: None
+    op = inst._load_browser_item(0, "audio_effects/Echo.adv")
+    automated.value = .8
+    assert op.poll() is rs._WAIT_FOR_TICK
+    track.devices.reverse()
+    assert op.poll() is rs._WAIT_FOR_TICK
+    track.devices.pop()
+    with pytest.raises(rs.CommandFailure, match="Inspect the target"):
+        for _ in range(op.max_ticks):
+            op.poll()
+    op.close(failed=True)
+    assert inst._song.view.selected_track is selected
+
+
+@pytest.mark.parametrize("category", ["instruments", "sounds", "drums"])
+def test_instrument_replacement_refused_for_cached_uri_but_effect_allowed(category):
+    preset = NS(name="Bass.adv", uri="preset:bass", is_loadable=True)
+    effect = NS(name="Utility", is_loadable=True, is_device=True)
+    inst, _ = host(audio_effects=NS(name="Audio Effects", children=[effect]),
+                   **{category: NS(name=category, children=[preset])})
+    inst.get_browser_items_at_path(category)
+    track = inst._song.tracks[0]
+    track.has_midi_input = track.has_audio_output = True
+    track.devices = [NS(name="Operator")]
+    with pytest.raises(ValueError, match="fresh MIDI track"):
+        inst._load_browser_item(0, preset.uri)
+    op = inst._load_browser_item(0, "audio_effects/Utility")
+    assert op.poll()["device_indices"] == [1]
+    op.close()
+
+
+@pytest.mark.parametrize("frozen", [True, False])
+def test_sound_guards_precede_selection_load_and_simpler_edits(frozen):
+    item = NS(name="Utility", is_device=True, is_loadable=True)
+    inst, browser = host(audio_effects=NS(children=[item]))
+    track = inst._song.tracks[0]
+    dev = NS(name="Chops", class_name="OriginalSimpler", voices=4)
+    track.devices = [dev]
+    track.is_frozen = frozen
+    inst._song.session_record = not frozen
+    del inst._song.view  # Guard must precede even reading the selection.
+    msg = "Unfreeze" if frozen else "Stop recording"
+    with pytest.raises(ValueError, match=msg):
+        inst._load_browser_item(0, "audio_effects/Utility")
+    args = dict(target_id=inst._identity_for(track), device_id=inst._identity_for(dev), voices=8)
+    with pytest.raises(ValueError, match=msg):
+        inst._cmd_edit_simpler(args)
+    assert dev.voices == 4 and track.devices == [dev]

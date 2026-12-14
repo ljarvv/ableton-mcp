@@ -7,7 +7,9 @@ from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from pydantic import StrictBool
 
+from . import composer, palette, saved_set, sound_tools, workflow
 from .bridge import ABLETON_HOST, ABLETON_PORT, AbletonCommandError, AbletonConnection
 from .remote_script_install import EXPECTED_REMOTE_SCRIPT_VERSION
 
@@ -19,6 +21,8 @@ connection = AbletonConnection(ABLETON_HOST, ABLETON_PORT)
 RECONNECT_READS = frozenset({
     "get_script_info", "get_session_info", "get_tracks_overview", "get_track_info",
     "get_notes", "get_browser_items_at_path", "search_browser", "get_locators",
+    "get_browser_roots", "get_drum_pads", "get_device_page", "get_plugin_presets",
+    "get_clip_automation", "get_rack_chain",
 })
 
 
@@ -32,7 +36,9 @@ async def lifespan(server):
 
 mcp = FastMCP("Ableton Live 9", lifespan=lifespan, instructions=(
     "Indices start at zero. Times and lengths are in beats. Inspect the Set before editing. "
-    "Never retry a timed-out edit without checking its result."
+    "Never retry a timed-out edit without checking its result. For creative briefs, "
+    "check available sounds and actual drum pad notes, preview musical patterns, then verify edits. "
+    "Track types include track, return and master (index 0). Device paths alternate device and chain indices."
 ))
 
 
@@ -54,9 +60,11 @@ def _exchange(command, params):
         if not connection.sock or command == "get_script_info":
             try:
                 info = connection.send_command("get_script_info")
-                if (not isinstance(info, dict) or info.get("script_version") != EXPECTED_REMOTE_SCRIPT_VERSION
+                if (not isinstance(info, dict) or info.get("script_version") not in (EXPECTED_REMOTE_SCRIPT_VERSION, "1.9.2-live9")
                         or info.get("protocol_version") != 1 or not isinstance(info.get("host_features"), dict)):
                     raise ToolError("Wrong Remote Script. Run this fork's installer and restart Live.")
+                connection.script_version = info["script_version"]
+                connection.capabilities = frozenset(info.get("capabilities", ()))
             except Exception:
                 # A command error normally leaves the socket open. A failed
                 # handshake must never let the next call skip verification.
@@ -64,6 +72,16 @@ def _exchange(command, params):
                 raise
             if command == "get_script_info":
                 return info
+        # A running Live instance may still have the previous script cached.
+        # Its write handlers lack the new guards. Retain inspection only.
+        if ((connection.capabilities and command not in connection.capabilities) or
+                (connection.script_version == "1.9.2-live9" and (
+                    not command.startswith("get_") and command != "search_browser" or
+                    command == "search_browser" and "kind" in params or
+                    command == "get_parameter_page" and "query" in params or
+                    command == "get_simpler"))):
+            raise ToolError("This feature needs the updated Remote Script. Save your work, close Live, "
+                            "run Setup-Live9.cmd and reopen Live.")
         return connection.send_command(command, params)
 
 
@@ -98,7 +116,9 @@ async def get_session_info(detail: bool = False):
 async def get_remote_script_info():
     """Check the active bridge, embedded Python and host capabilities."""
     r = await send("get_script_info")
-    return compact(version=r["script_version"], live=r.get("live"), python=r["python"], **r["host_features"])
+    return compact(version=r["script_version"], live=r.get("live"), python=r["python"],
+                   update_available=EXPECTED_REMOTE_SCRIPT_VERSION if r["script_version"] != EXPECTED_REMOTE_SCRIPT_VERSION else None,
+                   **r["host_features"])
 
 
 @mcp.tool()
@@ -185,19 +205,21 @@ async def modify_notes(track_index: int, clip_index: int, edit_key: list[str | N
 
 
 @mcp.tool()
-async def browse(path: str = "instruments", offset: int = 0, limit: int = 12):
-    """List a folder, e.g. instruments, audio_effects, midi_effects or drums. Limit 1–100."""
+async def browse(path: str = "instruments", offset: int = 0, limit: int = 12, kinds: bool = False):
+    """List a folder (1–100 items). Use an empty path for library roots. kinds adds file types."""
+    if not path:
+        return compact(roots=(await send("get_browser_roots"))["roots"])
     r = await send("get_browser_items_at_path", path=path, offset=offset, limit=limit)
-    return compact(path=path, columns="name,loadable,uri",
-                   items=[[i["name"], i["is_loadable"], i["uri"]] for i in r["items"]],
+    return compact(path=path, columns="name,loadable,uri" + (",kind" if kinds else ""),
+                   items=[[i["name"], i["is_loadable"], i["uri"]] + ([i.get("kind")] if kinds else []) for i in r["items"]],
                    next_offset=r.get("next_offset"), truncated=r.get("truncated"), reason=r.get("reason"))
 
 
 @mcp.tool()
-async def search_browser(query: str, category: str | None = None, limit: int = 6):
-    """Find devices or presets. Narrow by category or browse a folder if truncated."""
-    r = await send("search_browser", query=query, category=category, max_results=limit)
-    return compact(columns="path,loadable,uri", results=[[i["path"], i["is_loadable"], i["uri"]]
+async def search_browser(query: str, category: str | None = None, limit: int = 6, kind: str | None = None):
+    """Search words under a category or folder. Filter kind e.g. sample, device or preset. Narrow if truncated."""
+    r = await send("search_browser", query=query, category=category, max_results=limit, kind=kind)
+    return compact(columns="path,loadable,uri,kind", results=[[i["path"], i["is_loadable"], i["uri"], i.get("kind")]
                    for i in r["results"]], truncated=r["truncated"], reason=r.get("reason"),
                    unavailable=r.get("unavailable_categories") or None)
 
@@ -210,40 +232,49 @@ async def load_instrument_or_effect(track_index: int, uri: str):
 
 
 @mcp.tool()
-async def get_device_parameters(track_index: int, device_index: int, offset: int = 0, limit: int = 12):
-    """Read a parameter page (1–64). Set offset to a parameter index and limit to 1 for just that control."""
-    r = await send("get_parameter_page", track_index=track_index, device_index=device_index, offset=offset, limit=limit)
+async def get_device_parameters(track_index: int, device_index: int = 0, offset: int = 0, limit: int = 12,
+                                query: str | None = None, track_type: str | None = None,
+                                device_path: list[int] | None = None):
+    """Find controls by name or index (offset). Limit 1–64. Automation 1 playing, 2 overridden. Path overrides index."""
+    r = await send("get_parameter_page", track_index=track_index, device_index=device_index, offset=offset,
+                   limit=limit, query=query, track_type=track_type, device_path=device_path)
     keys = ("index", "name", "value", "min", "max", "display", "enabled", "quantized")
-    return compact(device=r["device"], count=r["count"], columns=",".join(keys),
-                   parameters=[[p[k] for k in keys] for p in r["parameters"]], next_offset=r.get("next_offset"))
+    return compact(device=r["device"], count=r["count"], columns=",".join(keys) + ",automation",
+                   edit_key=[r["track_id"], r["device_id"]], choices=r.get("choices"),
+                   choices_truncated=r.get("choices_truncated"),
+                   parameters=[[p[k] for k in keys] + [p.get("automation")] for p in r["parameters"]],
+                   next_offset=r.get("next_offset"))
 
 
 @mcp.tool()
-async def set_device_parameter(track_index: int, device_index: int, parameter_index: int, value: float):
+async def set_device_parameter(track_index: int, device_index: int, parameter_index: int, value: float,
+                               track_type: str | None = None, device_path: list[int] | None = None):
     """Set one enabled control in its reported numeric range and verify readback."""
     page = await send("get_parameter_page", track_index=track_index, device_index=device_index,
-                      offset=parameter_index, limit=1)
+                      offset=parameter_index, limit=1, track_type=track_type, device_path=device_path)
     if not page["parameters"]:
         raise ToolError("Parameter index out of range")
     p = page["parameters"][0]
     r = await send("set_device_parameter_value", track_index=track_index, target_id=page["track_id"],
                    device_index=device_index, device_id=page["device_id"], parameter_index=parameter_index,
-                   parameter_id=p["parameter_id"], value=value)
-    return compact(track_index=track_index, device_index=device_index, parameter_index=parameter_index,
+                   parameter_id=p["parameter_id"], value=value, track_type=track_type, device_path=device_path)
+    return compact(track_index=track_index, device_index=device_index if not device_path else None,
+                   device_path=device_path, track_type=track_type, parameter_index=parameter_index,
                    name=p["name"], value=r["value"], display=r["display"])
 
 
 @mcp.tool()
 async def mixer(track_index: int, volume: float | None = None, volume_db: float | None = None,
                 panning: float | None = None, mute: bool | None = None, solo: bool | None = None,
-                sends: dict[str, float] | None = None):
-    """Read or change track controls. Use volume 0–1 or volume_db, pan -1..1, sends keyed by index."""
-    r = await send("get_mixer_state", track_index=track_index)
+                sends: dict[str, float] | None = None, track_type: str | None = None):
+    """Read or change track, return or master. Volume 0–1 or volume_db, pan -1..1, sends keyed by index."""
+    r = await send("get_mixer_state", track_index=track_index, track_type=track_type)
     if any(v is not None for v in (volume, volume_db, panning, mute, solo, sends)):
         r = await send("set_track_mixer", track_index=track_index, target_id=r["target_id"], volume=volume,
-                       volume_db=volume_db, panning=panning, mute=mute, solo=solo, sends=sends)
-    return compact(track_index=track_index, volume=r["volume"]["value"], level=r["volume"]["display"],
-                   panning=r["panning"]["value"], mute=r["mute"], solo=r["solo"],
+                       volume_db=volume_db, panning=panning, mute=mute, solo=solo, sends=sends, track_type=track_type)
+    return compact(track_index=track_index, track_type=track_type, name=r.get("name"),
+                   volume=r["volume"]["value"], level=r["volume"]["display"],
+                   panning=r["panning"]["value"], mute=r.get("mute"), solo=r.get("solo"),
                    sends=[s["value"] for s in r["sends"]])
 
 
@@ -268,8 +299,8 @@ async def playback(action: Literal["start", "stop", "stop_all_clips", "fire_clip
 @mcp.tool()
 async def arrangement(action: Literal["show", "back_to_arrangement", "seek", "locators", "add_locator", "copy_clip"],
                       beat: float | None = None, track_index: int | None = None,
-                      clip_index: int | None = None, name: str | None = None):
-    """Seek while stopped, add/list locators, copy a Session clip (may overwrite), or restore timeline playback after Session."""
+                      clip_index: int | None = None, name: str | None = None, destination_confirmed: StrictBool = False):
+    """Seek while stopped, use locators or restore playback. Copy only to a user-confirmed destination (overwrite risk)."""
     if action == "back_to_arrangement":
         return compact(**await send(action))
     if action == "show":
@@ -285,9 +316,19 @@ async def arrangement(action: Literal["show", "back_to_arrangement", "seek", "lo
         return compact(**await send("create_locator", name=name or "", time=beat))
     if track_index is None or clip_index is None:
         raise ToolError("Supply both Session clip indices")
+    if not destination_confirmed:
+        raise ToolError("Live 9 cannot check for overlapping Arrangement clips. Confirm the destination with the user first.")
+    source = await send("get_target_identity", track_index=track_index, clip_index=clip_index)
+    if not source["clip"]:
+        raise ToolError("Source Session slot is empty")
     await send("duplicate_session_clip_to_arrangement", track_index=track_index,
-               clip_index=clip_index, destination_time=beat)
+               clip_index=clip_index, destination_time=beat, target_id=source["target_id"],
+               clip_id=source["clip"]["target_id"])
     return compact(track_index=track_index, clip_index=clip_index, copied_to=beat)
+
+
+for module in (composer, palette, saved_set, sound_tools, workflow):
+    module.register(mcp, send, compact)
 
 
 def main():

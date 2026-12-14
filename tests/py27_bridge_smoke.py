@@ -110,9 +110,21 @@ def main():
     # Keep the fake host independent of any local safety.json or event listeners.
     bridge.load_safety_config = lambda: bridge.validate_safety_config({})
     os.environ.pop("ABLETON_MCP_PASSIVE_LISTENERS", None)
+    # Reproduce Set replacement while the previous exclusive listener is
+    # still bound. Pump display callbacks exactly as Live would.
+    prior = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    prior.bind((bridge.HOST, 0))
+    prior.listen(1)
+    bridge.DEFAULT_PORT = prior.getsockname()[1]
     surface = bridge.create_instance(None)
+    assert not surface.running and surface._listen_after is not None
+    prior.close()
     client = None
     try:
+        deadline = time.time() + 3
+        while not surface.running and time.time() < deadline:
+            surface.update_display()
+            time.sleep(.01)
         assert surface.running
         client = socket.create_connection(surface.server.getsockname(), timeout=2)
         name = "Café 音"
@@ -135,7 +147,7 @@ def main():
                 assert client.recv(1) == b"", "Disconnect did not close the active client"
             finally:
                 client.close()
-    print("PASS Python %s: loopback, UTF-8, 5 requests, legacy MIDI tuples, shutdown (stub Live)" %
+    print("PASS Python %s: port recovery, loopback, UTF-8, 5 requests, legacy MIDI tuples, shutdown (stub Live)" %
           sys.version.split()[0])
 
 

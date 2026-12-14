@@ -1,5 +1,18 @@
 # Live 9 verification
 
+## Checkpoints and browser fixes in 1.10.1-live9
+
+The 37-tool server passed **480 automated tests** on Windows, plus the separate CPython 2.7.18 loopback check with a simulated host. The tool definitions use **5,521 tokens** with SDK 1.30.0 and `o200k_base`, about 55% fewer than the upstream 12,187. The installed script matched the checkout. Codex read a simulated Set and found a kit through a non-folder browser root with that installed script on an isolated port. The actual Live process still had 1.10.0 loaded during the following tests.
+
+| Real Live 9.7.7 check | Result and limits |
+|---|---|
+| Connection and browsing | Codex read the running version, transport and 11 tracks. The older browser search missed a kit because the root reported it was not a folder. The bounded fallback found the kit in Live. Check nested searches after reloading the new script. |
+| Composition and sound | Added seven tracks in a disposable copy, mapped two stock kits, loaded stock instruments and effects, changed patches and rack settings, wrote multi-section parts, copied and transformed a variation and checked notes. The Session snapshot included two alternate clips. |
+| Envelopes and Arrangement | Verified 519 step midpoints in 62 Session envelopes. Live accepted 56 timeline copies from Session clips containing 5,337 notes. This host cannot list Arrangement clips directly. Verify the saved timeline and automation in Live before relying on the copy. |
+| Session checkpoint | The new MCP command wrote and verified local JSON with 11 tracks, 58 Session clips and 5,569 notes. It leaves the native Save operation to Live. |
+| Transport | Some exact seeks failed readback while stopped. Positions 0.001 beats later worked in a test case. A failed verification triggers rollback. The server never silently moves to an approximate position. |
+| Audio | The audio driver was off for the full arrangement checks. No listening or meter result for this performance is claimed. Plug-in program selection on a third-party instrument remains untested. |
+
 ## Expanded profile 1.10.0-live9
 
 The 36-tool profile passed **475 automated tests** on Windows, including the optional audio suites. A Python 2.7.18 loopback test with a simulated host covered a busy port, split UTF-8, coalesced commands, note tuples and shutdown. Codex Desktop called the updated tools on a saved Live 9 file and on an isolated simulated host. The running older Control Surface had failed to bind its port during a Set change. The updated listener still needs a real Set-switch test. See the [production audit](production-audit.md) for the checks to repeat.

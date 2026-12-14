@@ -16,12 +16,13 @@ def test_places_and_scoped_word_search_ignore_order_and_case(host):
     preset = NS(name="Clap Soft.adg", uri="file:clap.adg", is_loadable=True)
     user = folder("Vintage Breaks", folder("Été 808", sample, preset))
     browser = NS(user_folders=[folder("Other", sample), user], legacy_libraries=[folder("Live 8")],
-                 plugins=folder("Plug-ins", NS(name="Strings", uri="vst:1", is_loadable=True)))
+                 plugins=folder("Plug-ins", NS(name="Strings", uri="query:Plugins#VST:Custom:Strings", is_loadable=True)))
     host.inst.application = lambda: NS(browser=browser)
     roots = call("browse", path="")["roots"]
     assert set(roots) == {"user_folders", "legacy_libraries", "plugins"}
     assert call("browse", path="Legacy Libraries")["items"][0][0] == "Live 8"
-    assert call("browse", path="Plug-ins", kinds=True)["items"] == [["Strings", True, "vst:1", "device"]]
+    assert call("browse", path="Plug-ins", kinds=True)["items"] == [
+        ["Strings", True, "query:Plugins#VST:Custom:Strings", "device"]]
     args = dict(category="User Folders/Vintage Breaks", query="Soft 808 CLAP")
     result = call("search_browser", kind="sample", **args)
     assert result["results"] == [["User Folders/Vintage Breaks/Été 808/Clap Soft.wav",

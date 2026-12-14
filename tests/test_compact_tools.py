@@ -85,6 +85,17 @@ def test_compound_track_creation_is_one_edit_and_never_retried_on_timeout(monkey
     assert exchange.call_args.args == ("edit_structure", dict(action="create_track", name="Voice", kind="audio"))
 
 
+@pytest.mark.parametrize("restored", [True, False])
+def test_failed_seek_retains_rollback_status_and_never_moves_again(monkeypatch, restored):
+    exchange = Mock(side_effect=live9.AbletonCommandError(
+        "Readback mismatch for current_song_time", {"details": {"rollback_complete": restored}}))
+    monkeypatch.setattr(live9, "_exchange", exchange)
+    result = call("arrangement", action="seek", beat=4, error=True)
+    assert "get_session_info" in result and "rollback_complete" in result
+    assert ("4.001" in result) is restored
+    exchange.assert_called_once_with("set_current_song_time", {"time": 4})
+
+
 def test_browse_returns_only_requested_page_and_usable_fallback_path(host):
     children = [SimpleNamespace(name=name, is_loadable=True) for name in ("Analog", "Operator")]
     instruments = SimpleNamespace(name="Instruments", children=children)
@@ -95,6 +106,17 @@ def test_browse_returns_only_requested_page_and_usable_fallback_path(host):
     assert second["items"] == [["Operator", True, "instruments/Operator"]]
     assert "next_offset" not in second
     assert "1..100" in call("browse", limit=101, error=True)
+
+
+def test_cached_non_folder_query_root_uses_bounded_page_fallback(monkeypatch):
+    exchange = Mock(side_effect=[
+        {"results": [], "visited": 1, "truncated": False},
+        {"items": [dict(name="Hat", kind="sample")], "next_offset": 100},
+        {"items": [dict(name="Rock Kit.adg", kind="preset", uri="query:kit", is_loadable=True)]}])
+    monkeypatch.setattr(live9, "_exchange", exchange)
+    r = call("search_browser", category="drums", query="rock kit", kind="preset")
+    assert r["results"] == [["drums/Rock Kit.adg", True, "query:kit", "preset"]]
+    assert r["truncated"] and exchange.call_count == 3
 
 
 def test_notes_batch_is_one_write_and_preserves_precision(host):

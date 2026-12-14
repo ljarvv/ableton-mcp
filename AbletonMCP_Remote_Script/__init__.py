@@ -62,7 +62,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.10.0-live9"
+SCRIPT_VERSION = "1.10.1-live9"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -1519,7 +1519,9 @@ class AbletonMCP(ControlSurface):
                             state["results"].append(row)
                     if depth >= max_depth:
                         state["reason"] = "depth_limit"
-                    elif getattr(item, "is_folder", True) or getattr(item, "is_device", False):
+                    # Live 9.7.7 root query objects expose iter_children even
+                    # when both is_folder and is_device are false.
+                    elif depth == 0 or getattr(item, "is_folder", True) or getattr(item, "is_device", False):
                         pending.append(children(item, path, depth))
                 except (AttributeError, RuntimeError):
                     state["reason"] = "unavailable_node"
@@ -2634,7 +2636,11 @@ class AbletonMCP(ControlSurface):
                     if state["error"]:
                         raise state["error"]
                     for owner, attr, old, value in snapshots:
-                        if not values_equal(getattr(owner, attr), value):
+                        observed = getattr(owner, attr)
+                        if not values_equal(observed, value):
+                            if attr == "current_song_time":
+                                raise ValueError("Readback mismatch for current_song_time (requested %r, got %r)" %
+                                                 (value, observed))
                             raise ValueError("Readback mismatch for " + attr)
                     return report() if report else {"changed_fields": len(snapshots), "verified": True}
                 except Exception as error:
@@ -3399,7 +3405,7 @@ class AbletonMCP(ControlSurface):
             return "set"
         if not loadable:
             return "other"
-        if getattr(item, "is_device", False) or uri.startswith(("device:", "vst:", "au:", "plugin#")):
+        if getattr(item, "is_device", False) or uri.startswith(("device:", "vst:", "au:", "plugin#", "query:plugins#vst:")):
             return "device"
         if uri.startswith("preset:") or any(n.endswith((".adv", ".adg", ".amxd", ".fxp", ".fxb", ".aupreset")) for n in names):
             return "preset"
@@ -4554,7 +4560,7 @@ class AbletonMCP(ControlSurface):
 
                 arrangement_clips = []
                 try:
-                    for clip in track.arrangement_clips:
+                    for clip in getattr(track, "arrangement_clips", ()):
                         arrangement_clips.append(
                             self._serialize_arrangement_clip(
                                 clip, include_notes=include_notes

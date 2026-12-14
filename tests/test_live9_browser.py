@@ -83,6 +83,15 @@ def test_search_prioritizes_native_devices_and_keeps_nested_uris():
     assert browser.instruments.visited == []
 
 
+def test_live9_non_folder_query_root_still_has_children():
+    item = NS(name="BritishVintage.adg", uri="query:Drums#FileId_1", is_loadable=True)
+    root = NS(name="Drums", is_folder=False, is_device=False, children=[item])
+    inst, _ = host(drums=root)
+    result = inst._cmd_search_browser(dict(category="drums", query="british", kind="preset")).poll()
+    assert result["results"][0]["uri"] == item.uri
+    assert result["visited"] == 2
+
+
 def test_no_recursive_load_scan_and_no_load_during_hotswap():
     folder = LazyFolder()
     inst, browser = host(instruments=folder)

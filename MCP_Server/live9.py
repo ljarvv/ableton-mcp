@@ -60,7 +60,8 @@ def _exchange(command, params):
         if not connection.sock or command == "get_script_info":
             try:
                 info = connection.send_command("get_script_info")
-                if (not isinstance(info, dict) or info.get("script_version") not in (EXPECTED_REMOTE_SCRIPT_VERSION, "1.9.2-live9")
+                if (not isinstance(info, dict) or info.get("script_version") not in (
+                        EXPECTED_REMOTE_SCRIPT_VERSION, "1.10.0-live9", "1.9.2-live9")
                         or info.get("protocol_version") != 1 or not isinstance(info.get("host_features"), dict)):
                     raise ToolError("Wrong Remote Script. Run this fork's installer and restart Live.")
                 connection.script_version = info["script_version"]
@@ -96,6 +97,11 @@ async def send(command, **params):
             await asyncio.sleep(0.6)
             return await asyncio.to_thread(_exchange, command, args)
     except AbletonCommandError as error:
+        if command == "set_current_song_time" and "Readback mismatch" in str(error):
+            message = f"{error}. Check the stopped playhead with get_session_info."
+            if error.error.get("details", {}).get("rollback_complete") and args.get("time", 1e9) <= 1e9 - 0.001:
+                message += f" If approximate positioning is acceptable, try beat {args['time'] + 0.001:.6f}."
+            raise ToolError(compact(message=message, **error.error)) from error
         raise ToolError(compact(message=str(error), **error.error)) from error
     except (OSError, ValueError) as error:
         raise ToolError(str(error)) from error
@@ -219,6 +225,25 @@ async def browse(path: str = "instruments", offset: int = 0, limit: int = 12, ki
 async def search_browser(query: str, category: str | None = None, limit: int = 6, kind: str | None = None):
     """Search words under a category or folder. Filter kind e.g. sample, device or preset. Narrow if truncated."""
     r = await send("search_browser", query=query, category=category, max_results=limit, kind=kind)
+    # A running 1.10.0 surface can mark a query root as a non-folder.
+    # Page its children directly until Live reloads the fixed script.
+    if (category and "/" not in category and r.get("visited") == 1 and not r["truncated"]
+            and not r["results"] and not r.get("unavailable_categories")):
+        terms = query.lower().split()
+        for offset in range(0, 500, 100):
+            page = await send("get_browser_items_at_path", path=category, offset=offset, limit=100)
+            for item in page["items"]:
+                label = item["name"].lower()
+                if kind and item.get("kind") != kind:
+                    continue
+                if any(t in label for t in terms) and all(t in label or t in category.lower() for t in terms):
+                    r["results"].append(dict(item, path=category + "/" + item["name"]))
+                if len(r["results"]) == limit:
+                    break
+            if len(r["results"]) == limit or page.get("next_offset") is None:
+                break
+        if page["items"] or r["results"]:
+            r.update(truncated=True, reason="Top level only. Search a subfolder or reload the updated surface.")
     return compact(columns="path,loadable,uri,kind", results=[[i["path"], i["is_loadable"], i["uri"], i.get("kind")]
                    for i in r["results"]], truncated=r["truncated"], reason=r.get("reason"),
                    unavailable=r.get("unavailable_categories") or None)

@@ -49,3 +49,27 @@ def test_saved_file_constraints_and_invalid_content(tmp_path, monkeypatch):
     monkeypatch.setattr(saved_set, "MAX_XML", 128)
     path.write_bytes(gzip.compress(SET.encode()))
     assert "64 MiB" in call("saved_arrangement", path=str(path), error=True)
+
+
+def test_session_checkpoint_is_separate_verified_and_never_overwrites(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    from MCP_Server import live9
+
+    snapshot = {"schema": "ableton_mcp_snapshot_v2", "session": {"is_playing": False},
+                "tracks": [{"name": "Clavé", "clip_slots": [
+                    {"has_clip": True, "clip": {"notes": [{"pitch": 48}]}}]}]}
+    def read(command, params):
+        assert command in ("get_session_info", "get_session_snapshot")
+        return snapshot if command == "get_session_snapshot" else snapshot["session"]
+
+    monkeypatch.setattr(live9, "_exchange", read)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert "letters" in call("save_checkpoint", label="../outside", error=True)
+    first = call("save_checkpoint", label="Band")
+    second = call("save_checkpoint", label="Band")
+    assert first["notes"] == first["tracks"] == first["clips"] == 1
+    assert first["checkpoint"] != second["checkpoint"]
+    assert json.loads(Path(first["checkpoint"]).read_text(encoding="utf8")) == snapshot
+    snapshot["session"]["is_playing"] = True
+    assert "Stop playback" in call("save_checkpoint", error=True)

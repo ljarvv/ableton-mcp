@@ -1,8 +1,8 @@
 # Ableton MCP for Live 9
 
-Make music in Live from a local MCP client. This fork of [Siddharth Ahuja’s Ableton MCP](https://github.com/ahujasid/ableton-mcp) retains the original [MIT license](LICENSE) and the upstream TCP bridge. The default profile offers 36 music tools. It needs no API key, Supabase account, recorder, audio analysis library or Max for Live.
+Make music in Live from a local MCP client. This fork of [Siddharth Ahuja’s Ableton MCP](https://github.com/ahujasid/ableton-mcp) retains the original [MIT license](LICENSE) and the upstream TCP bridge. The default profile offers 37 music tools. It needs no API key, Supabase account, recorder, audio analysis library or Max for Live.
 
-**Target system** — Windows 10 Pro with Ableton Live 9 Suite 9.7.7, 64-bit. The original 19-tool version ran here with Python 2.7.12 inside Live and Python 3.12.16 outside. The expanded tool set has passed automated checks. See the [production audit and test plan](docs/production-audit.md) for what still needs a real Live session. Other Live editions, patch versions and platforms have not been tested.
+**Target system** — Windows 10 Pro with Ableton Live 9 Suite 9.7.7, 64-bit, Python 2.7.12 inside Live and Python 3.12 outside. A real Live session tested seven additional MIDI tracks, stock instruments, Session automation and Arrangement copy commands. The [verification record](docs/live9-verification.md) covers the results and remaining checks. Other Live editions, patch versions and platforms have not been tested.
 
 ## Install on Windows
 
@@ -18,7 +18,13 @@ For a quick read-only connection test, open PowerShell in the checkout and run
 .\.live9\Scripts\python.exe -I tools\check_live9.py
 ```
 
-Expect 36 tools, Remote Script `1.10.0-live9`, the Live and Python versions, and a short Set summary. This checks the actual stdio client, the installed server and the active Live instance. A running older `1.9.2-live9` script supports basic inspection only with this server. Save your work, close Live, run setup again and reopen both apps to finish upgrading.
+Expect 37 tools, Remote Script `1.10.1-live9`, the Live and Python versions, and a short Set summary. This checks the actual stdio client, the installed server and the active Live instance. The server also handles 1.10.0 with a fallback for top-level searches. A running older `1.9.2-live9` script supports basic inspection only with this server. Save your work, close Live, run setup again and reopen both apps to finish upgrading.
+
+### Saving your work
+
+Use **Ctrl+S in Live** to save the current Set, or **Ctrl+Shift+S** to start an independent copy. The [Live 9 Song interface](https://midiremotescripts.structure-void.com/reference/live9/Live.Song.runtime/) has no documented native Save command. The MCP server never sends keyboard shortcuts.
+
+For a second, local record while stopped, ask for `save_checkpoint`. Each call writes and verifies a new JSON file under `~/Documents/Ableton MCP Checkpoints`. It includes Session MIDI notes, clip information, the mixer and exposed device parameters. A full snapshot can briefly occupy Live on a large Set. The file may contain local sample paths. Keep it private. Audio files, hidden plug-in state, full envelopes and Live 9 Arrangement clips require a native Set save. A checkpoint cannot be opened as an .als file.
 
 ### Client settings
 

@@ -1,8 +1,13 @@
-"""Narrow read-only view of a saved Live 9 Set. No Live calls or media access."""
+"""Read-only saved Set inspection and independent local Session JSON backups."""
 import asyncio
+from datetime import datetime, timezone
 import gzip
+import json
 import math
+import os
 from pathlib import Path, PureWindowsPath
+import re
+import tempfile
 from typing import Literal
 import xml.etree.ElementTree as ET
 import zlib
@@ -86,7 +91,41 @@ def _inspect(path, view, track_index, offset, limit):
         raise ToolError("Cannot read this saved Live 9 Set. Check its local path and format.") from exc
 
 
+def _write_checkpoint(snapshot, label):
+    root = Path.home() / "Documents" / "Ableton MCP Checkpoints"
+    root.mkdir(parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix=datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%SZ-"),
+                                   dir=root))
+    path = folder / ("Session - " + label + ".json")
+    payload = json.dumps(snapshot, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    with path.open("xb") as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+    if path.read_bytes() != payload:
+        raise ToolError("Checkpoint did not pass file verification")
+    return str(path)
+
+
 def register(mcp, send, compact):
+    @mcp.tool()
+    async def save_checkpoint(label: str = "Music"):
+        """Write a new local JSON backup of Session notes, mixer and exposed devices while stopped. No .als save, audio, curves or timeline."""
+        if not re.fullmatch(r"[\w -]{1,64}", label) or not label.strip():
+            raise ToolError("Use 1–64 letters, numbers, spaces, hyphens or underscores")
+        if (await send("get_session_info"))["is_playing"]:
+            raise ToolError("Stop playback before taking a full Session checkpoint")
+        snapshot = await send("get_session_snapshot", include_notes=True, include_params=True)
+        if snapshot.get("schema") != "ableton_mcp_snapshot_v2" or snapshot["session"]["is_playing"]:
+            raise ToolError("A stopped Live Set with snapshot support is required")
+        clips = [slot["clip"] for track in snapshot["tracks"] for slot in track["clip_slots"] if slot["has_clip"]]
+        if any(clip.get("is_recording") for clip in clips):
+            raise ToolError("Stop recording before taking a checkpoint")
+        path = await asyncio.to_thread(_write_checkpoint, snapshot, label.strip())
+        return compact(checkpoint=path, tracks=len(snapshot["tracks"]), clips=len(clips),
+                       notes=sum(len(clip.get("notes", [])) for clip in clips),
+                       format="Session JSON only. Save the Set separately in Live.")
+
     @mcp.tool()
     async def saved_arrangement(path: str, view: Literal["clips", "locators", "tempo"] = "clips",
                                 track_index: int | None = None, offset: int = 0, limit: int = 16):

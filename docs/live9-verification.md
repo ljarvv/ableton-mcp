@@ -8,10 +8,10 @@ The 37-tool server passed **480 automated tests** on Windows, plus the separate 
 |---|---|
 | Connection and browsing | Codex read the running version, transport and 11 tracks. The older browser search missed a kit because the root reported it was not a folder. The bounded fallback found the kit in Live. Check nested searches after reloading the new script. |
 | Composition and sound | Added seven tracks in a disposable copy, mapped two stock kits, loaded stock instruments and effects, changed patches and rack settings, wrote multi-section parts, copied and transformed a variation and checked notes. The Session snapshot included two alternate clips. |
-| Envelopes and Arrangement | Verified 519 step midpoints in 62 Session envelopes. Live accepted 56 timeline copies from Session clips containing 5,337 notes. This host cannot list Arrangement clips directly. Verify the saved timeline and automation in Live before relying on the copy. |
+| Envelopes and Arrangement | Verified 519 step midpoints in 62 Session envelopes. Live accepted 56 timeline copies from Session clips containing 5,337 notes. During playback the guitar phaser and flanger mixes, bass amp mix, pad filter and percussion pan all changed with the written steps. A short guitar delay throw moved from 7% to 38% and back to 7%. This host cannot list Arrangement clips directly. The complete saved timeline still needs a separate file check. |
 | Session checkpoint | The new MCP command wrote and verified local JSON with 11 tracks, 58 Session clips and 5,569 notes. It leaves the native Save operation to Live. |
 | Transport | Some exact seeks failed readback while stopped. Positions 0.001 beats later worked in a test case. A failed verification triggers rollback. The server never silently moves to an approximate position. |
-| Audio | The audio driver was off for the full arrangement checks. No listening or meter result for this performance is claimed. Plug-in program selection on a third-party instrument remains untested. |
+| Audio | Once ASIO was available, read-only MCP polling saw the playhead advance through 4/4 and 7/4, with nonzero output on the reference, all seven new tracks and the master at their respective entries. This checks internal signal. Speaker output, mix balance and third-party instrument programs remain unverified. |
 
 ## Expanded profile 1.10.0-live9
 

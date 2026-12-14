@@ -2,11 +2,11 @@
 
 Make music in Live from a local MCP client. This fork of [Siddharth Ahuja’s Ableton MCP](https://github.com/ahujasid/ableton-mcp) retains the original [MIT license](LICENSE) and the upstream TCP bridge. The default profile offers 45 music tools. It needs no API key, Supabase account, recorder, audio analysis library or Max for Live.
 
-**Target system** — Windows 10 Pro with Ableton Live 9 Suite 9.7.7, 64-bit, Python 2.7.12 inside Live and Python 3.12 outside. A real Live session tested seven additional MIDI tracks, stock instruments, Session automation and Arrangement copy commands. The [verification record](docs/live9-verification.md) covers the results and remaining checks. Other Live editions, patch versions and platforms have not been tested.
+**Target system** — Windows 10 Pro with Ableton Live 9 Suite 9.7.7, 64-bit, Python 2.7.12 inside Live and Python 3.12 outside. Codex tested all eight new production tools over MCP in a disposable Set, including a four-part band with Session and Arrangement playback. The [verification record](docs/live9-verification.md) covers results and limitations. Other Live editions, patch versions and platforms have not been tested.
 
 ## Install on Windows
 
-1. Save your work and close Live. Download [the production update ZIP](https://github.com/ljarvv/ableton-mcp/archive/refs/heads/codex/live9-guarded-production.zip) and extract it to a permanent, writable folder. If you already have this checkout, use it. This review branch is **codex/live9-guarded-production**. Test edits in a disposable Set first.
+1. Save your work and close Live. Download [the Live 9 branch ZIP](https://github.com/ljarvv/ableton-mcp/archive/refs/heads/codex/live9-compat.zip) and extract it to a permanent, writable folder. If you already have this checkout, use it. The branch is **codex/live9-compat**. Test edits in a disposable Set first.
 2. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) if needed. In PowerShell, run `winget install --id astral-sh.uv -e`, then reopen PowerShell. Skip this step if the folder already contains `.tools\uv.exe`.
 3. Double-click **Setup-Live9.cmd**. It installs a private Python 3.12 environment in `.live9`, installs this checkout using the locked dependencies, copies the Control Surface, and writes client settings. It backs up any replaced script and cached bytecode. It leaves an identical installation alone.
 4. Open Live and press **Ctrl+,**. Choose **Link MIDI**. Pick **AbletonMCP** in an empty **Control Surface** row. Leave its **Input** and **Output** at **None**. Keep existing hardware controllers in their own rows.
@@ -80,7 +80,7 @@ Use one MCP connection throughout. Ask for a preview, then approve that exact pl
 2. `create_instrument_track` sets up a new MIDI track with an available instrument or kit, optional audio effects, controls and levels. `design_sound` changes an existing chain. New devices need to load before the server can check their controls. Keep Hot-Swap off.
 3. `write_arrangement_section` creates up to eight parts in empty Session slots on the same row, up to 4,096 notes total. `analyze_performance` reports note lengths, gaps, overlaps and velocity. `humanize_performance` adjusts timing, touch and sustain for guitar, keys, lead, bass or drums. Use a fixed seed for repeatable results.
 4. `automate_section` writes up to 16 Session envelopes and checks step midpoints. Only confirm overwrites you intend. If you want timeline copies, finish the music and automation first, check the destination in Live and request the copy once. An accepted copy is still unverified until you check the timeline.
-5. Use `verify_production` to check selected tracks, Session counts, envelope samples and optional routing. It never starts playback. A stationary transport or zero meter does not prove that audio was heard.
+5. Use `verify_production` to check selected tracks, Session counts, envelope samples and optional routing. It never starts playback. Live may automatically record-arm a track after loading an instrument. Check the `armed` list and use `mixer` with `disarm=true` on the intended track while stopped before launching a scene.
 
 Keep the Set still during edits. A sequence of Live actions can finish partway. If it stops, check the reported step and inspect the affected tracks before trying again. The server will never repeat the edit automatically. See the [worked example and safeguards](docs/production-audit.md#production-tools-in-1110).
 
@@ -97,7 +97,7 @@ Keep the Set still during edits. A sequence of Live actions can finish partway. 
 | Automate | `get_clip_automation` samples Session envelopes. `write_clip_automation` inserts up to 32 steps and checks their midpoints. Use `device_path=[]` for mixer automation, with parameter 0 for volume, 1 for pan and 2 onward for sends. |
 | Organize a Set | `scenes` lists, creates, duplicates, renames and fires Session rows. Disarm tracks before launch. `song_settings` reads or changes meter, metronome and groove where supported. `routing` lists and sets exact track I/O choices while stopped and disarmed. |
 | Mix and shape sound | `mixer` reads or changes volume, dB, pan, sends, mute and solo. `get_device_parameters` lists 12 at a time. Use `offset` and `limit=1` to inspect one. `set_device_parameter` checks its range and reads the result back. |
-| Play and arrange | `set_tempo`, `playback` and `arrangement`. Fire/stop clips, start/stop playback, seek while stopped, list or add locators, copy Session clips to the timeline, show Arrangement, or use `back_to_arrangement` after triggering Session clips. |
+| Play and arrange | `set_tempo`, `playback` and `arrangement`. Fire/stop clips, start/stop playback, seek while stopped, list or add locators, copy Session clips to the timeline, show Arrangement, or use `back_to_arrangement` after triggering Session clips. Starting playback checks whether the beat advances. |
 
 All track, slot, device and parameter indices start at zero. Times are in beats. Four beats make one bar in 4/4. A clip launch is a request subject to Live’s quantization. Check playing status if timing matters. Use the returned `next_offset` to page through results.
 
@@ -120,6 +120,8 @@ The loopback port accepts commands from local programs without authentication. K
 
 ### Maintenance and troubleshooting
 
+- **Play lights up but the song stays still.** Live 9 can report Play with no audio device. If MCP reports `stationary`, stop, check Preferences → Audio and external sync, then try a short section. `verify_production` can check for moving beats and sample the track and master meters. Meter activity confirms internal signal only. The bridge never switches audio devices or changes your system volume.
+
 - **Live cannot find AbletonMCP.** The verified destination is `C:\ProgramData\Ableton\Live 9 Suite\Resources\MIDI Remote Scripts\AbletonMCP\__init__.py`. [Ableton introduced User Library remote scripts in Live 10.1.13](https://help.ableton.com/hc/en-us/articles/209072009-Installing-third-party-remote-scripts). The similarly named Preferences folder is for instant mappings. Live 9 needs the application folder. Restart Live after copying.
 - **Custom location or several versions.** After the environment has been created, close Live and run the commands below. Adjust the target to the folder containing `_Framework`. For a permissions error, use a Windows account allowed to write to that application directory.
 - **Connection failed.** Check the selected Control Surface, close duplicate Live instances and confirm no other app owns port 9877. Check `%APPDATA%\Ableton\Live 9.7.7\Preferences\Log.txt` for `AbletonMCP`. Windows may briefly keep the previous listener alive when loading a Set. Version 1.10 retries automatically. Wait for loading to finish, then read the Set again. If the old script is loaded, save your work, close Live and run setup.
@@ -132,4 +134,4 @@ The loopback port accepts commands from local programs without authentication. K
 .\.live9\Scripts\python.exe -I tools\client_config.py
 ```
 
-See [verification and measured token use](docs/live9-verification.md) for the actual Live checks, automated tests and measurement commands. Development starts at [upstream commit b13266a](https://github.com/ahujasid/ableton-mcp/commit/b13266a). The [production update](https://github.com/ljarvv/ableton-mcp/tree/codex/live9-guarded-production) builds on [codex/live9-compat](https://github.com/ljarvv/ableton-mcp/tree/codex/live9-compat).
+See [verification and measured token use](docs/live9-verification.md) for the actual Live checks, automated tests and measurement commands. Development starts at [upstream commit b13266a](https://github.com/ahujasid/ableton-mcp/commit/b13266a). The fork branch is [codex/live9-compat](https://github.com/ljarvv/ableton-mcp/tree/codex/live9-compat).

@@ -227,9 +227,10 @@ async def send(command, **params):
             return await asyncio.to_thread(_exchange, command, args)
     except AbletonCommandError as error:
         if command == "set_current_song_time" and "Readback mismatch" in str(error):
-            message = f"{error}. Check the stopped playhead with get_session_info."
+            message = (f"{error}. Check the stopped playhead with get_session_info. "
+                       "If it did not move, check Audio Preferences and external sync.")
             if error.error.get("details", {}).get("rollback_complete") and args.get("time", 1e9) <= 1e9 - 0.001:
-                message += f" If approximate positioning is acceptable, try beat {args['time'] + 0.001:.6f}."
+                message += f" Only for a tiny rounding error, consider beat {args['time'] + 0.001:.6f}."
             raise ToolError(compact(message=message, **error.error)) from error
         raise ToolError(compact(message=str(error), **error.error)) from error
     except (OSError, ValueError) as error:
@@ -357,12 +358,13 @@ async def get_notes(track_index: int, clip_index: int, offset: int = 0, limit: i
 @mcp.tool()
 async def modify_notes(track_index: int, clip_index: int, edit_key: list[str | None], notes: list[dict[str, Any]]):
     """Use get_notes edit_key. Each edit needs note_id and changed pitch/start_time/duration/velocity/mute."""
-    if len(edit_key) != 3:
+    if len(edit_key) != 3 or not all(edit_key):
         raise ToolError("Read get_notes again and pass the complete edit_key")
     r = await send("modify_notes", track_index=track_index, clip_index=clip_index, location="session",
                    target_id=edit_key[0], clip_id=edit_key[1], revision=edit_key[2], notes=notes)
-    return compact(track_index=track_index, clip_index=clip_index,
-                   modified=r.get("modified_count", len(r.get("modified_ids", []))))
+    if r.get("verified") is not True or r.get("modified_count") != len(notes) or r.get("clip_id") != edit_key[1]:
+        raise ToolError("Edit outcome unverified. Inspect get_notes before retrying.")
+    return compact(track_index=track_index, clip_index=clip_index, modified=r["modified_count"], verified=True)
 
 
 @mcp.tool()
@@ -453,12 +455,18 @@ async def set_device_parameter(track_index: int, device_index: int, parameter_in
 @mcp.tool()
 async def mixer(track_index: int, volume: float | None = None, volume_db: float | None = None,
                 panning: float | None = None, mute: bool | None = None, solo: bool | None = None,
-                sends: dict[str, float] | None = None, track_type: str | None = None):
-    """Read or change track, return or master. Volume 0–1 or volume_db, pan -1..1, sends keyed by index."""
+                sends: dict[str, float] | None = None, track_type: str | None = None,
+                disarm: StrictBool = False):
+    """Volume 0–1 or volume_db, pan -1..1, sends by index. Disarm a stopped track before firing a scene."""
+    if disarm and track_type not in (None, "track"):
+        raise ToolError("Only regular tracks can be disarmed")
     r = await send("get_mixer_state", track_index=track_index, track_type=track_type,
                    with_return_ids=True if sends else None)
-    if any(v is not None for v in (volume, volume_db, panning, mute, solo, sends)):
+    clear_arm = disarm and r.get("arm") is True
+    if clear_arm or any(v is not None for v in (volume, volume_db, panning, mute, solo, sends)):
         expected, buses = {}, {}
+        if clear_arm:
+            expected["arm"] = True
         if volume is not None or volume_db is not None:
             expected["volume"] = r["volume"]["value"]
         if panning is not None:
@@ -480,11 +488,12 @@ async def mixer(track_index: int, volume: float | None = None, volume_db: float 
                 buses[key] = before["return_id"]
         r = await send("set_track_mixer", track_index=track_index, target_id=r["target_id"], volume=volume,
                        volume_db=volume_db, panning=panning, mute=mute, solo=solo, sends=sends, track_type=track_type,
-                       expected_mixer=expected, expected_return_ids=buses or None)
+                       expected_mixer=expected, expected_return_ids=buses or None,
+                       arm=False if clear_arm else None, require_stopped=True if disarm else None)
     return compact(track_index=track_index, track_type=track_type, name=r.get("name"),
                    volume=r["volume"]["value"], level=r["volume"]["display"],
                    panning=r["panning"]["value"], mute=r.get("mute"), solo=r.get("solo"),
-                   sends=[s["value"] for s in r["sends"]])
+                   armed=r.get("arm") if disarm or r.get("arm") else None, sends=[s["value"] for s in r["sends"]])
 
 
 @mcp.tool()
@@ -496,14 +505,23 @@ async def set_tempo(tempo: float):
 @mcp.tool()
 async def playback(action: Literal["start", "stop", "stop_all_clips", "fire_clip", "stop_clip"],
                    track_index: int | None = None, clip_index: int | None = None):
-    """Start/stop transport or trigger a Session clip by both indices. Clip launches may be quantized."""
+    """Start and check beat movement, stop, or request a quantized Session clip launch/stop by both indices."""
     if action in ("fire_clip", "stop_clip"):
         if track_index is None or clip_index is None:
             raise ToolError("Specify track_index and clip_index")
         guard = await _target(track_index, clip_index)
         await send(action, track_index=track_index, clip_index=clip_index, **guard)
         return compact(requested=action, track_index=track_index, clip_index=clip_index)
-    return compact(**await send({"start": "start_playback", "stop": "stop_playback"}.get(action, action)))
+    if action == "start":
+        await send("start_playback")
+        # Measure after Play is acknowledged. A jump to the start locator alone
+        # says nothing about whether the audio clock is actually running.
+        first = await send("get_session_info")
+        await asyncio.sleep(.18)
+        last = await send("get_session_info")
+        return compact(is_playing=last["is_playing"], beat=last["current_song_time"],
+                       **verification.transport(first, last))
+    return compact(**await send("stop_playback" if action == "stop" else action))
 
 
 @mcp.tool()

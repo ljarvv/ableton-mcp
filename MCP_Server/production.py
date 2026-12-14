@@ -360,7 +360,9 @@ def register(mcp, send, compact):
         state = [sid, list(targets.values()), snapshots]
         if expected is None:
             return compact(**_preview(previews, "automation", a, state), arrangement_beat=beat,
-                           envelopes=[[e["track_index"], e["clip_index"], s["parameter"], len(e["steps"])]
+                           columns="track,slot,device_path,param,name,steps",
+                           envelopes=[[e["track_index"], e["clip_index"], e["device_path"],
+                                       e["parameter_index"], s["parameter"], len(e["steps"])]
                                       for e, s in zip(envelopes, snapshots)])
         previews.check(expected, state)
         done, accepted = [], []
@@ -438,5 +440,10 @@ def register(mcp, send, compact):
             _require(r.get("verified") and r["modified_count"] == len(edits) and r["clip_id"] == addr["clip_id"],
                      "Edit not verified")
         except Exception as error:
+            # The host rejects transport_running before opening the undo step.
+            # There is only one mutation in this tool, so the outcome is known.
+            failure = getattr(error.__cause__, "error", None)
+            if isinstance(failure, dict) and failure.get("code") == "transport_running":
+                raise ToolError("Playback or recording started. No notes changed. Stop and preview again.") from error
             raise _partial(compact, f"Track {idx['track_index']}, slot {idx['clip_index']}", [], [], error) from error
         return compact(**idx, modified=len(edits), verified=True)

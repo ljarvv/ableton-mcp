@@ -345,7 +345,12 @@ def test_expired_request_is_refused_before_worker_observes_timeout(script_module
 
 
 def test_timeout_during_execution_reports_uncertain_outcome(script_module, monkeypatch):
-    monkeypatch.setattr(script_module, "COMMAND_TIMEOUT", 0.02)
+    # Advance the request clock only once Live begins the command. A short
+    # wall-clock deadline can expire in the queue on a busy audio workstation,
+    # which tests a different case (pending cancellation) covered above.
+    started = threading.Event()
+    monkeypatch.setattr(script_module, "_command_clock",
+                        lambda: script_module.COMMAND_TIMEOUT + 1.0 if started.is_set() else 0.0)
     inst = make_instance(script_module)
     calls = []
     worker, replies = start_request(inst, {"type": "start_playback"})
@@ -353,6 +358,7 @@ def test_timeout_during_execution_reports_uncertain_outcome(script_module, monke
     def execute():
         calls.append("played")
         # A running Live operation cannot be interrupted. Let its worker time out.
+        started.set()
         worker.join(1.0)
         return {"is_playing": True}
 

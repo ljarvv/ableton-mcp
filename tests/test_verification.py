@@ -23,6 +23,17 @@ def test_append_refuses_changed_clip_and_unverified_write(host):
     assert len(replacement.rows) == 2
 
 
+@pytest.mark.parametrize("reply", [{"modified_count": 1, "clip_id": "c"},
+                                    {"verified": True, "modified_count": 1, "clip_id": "other"},
+                                    {"verified": True, "modified_count": 0, "clip_id": "c"}])
+def test_explicit_note_change_needs_verified_count_and_clip(monkeypatch, reply):
+    exchange = Mock(return_value=reply)
+    monkeypatch.setattr(live9, "_exchange", exchange)
+    result = call("modify_notes", track_index=0, clip_index=0, edit_key=["t", "c", "r"],
+                  notes=[{"note_id": 1, "velocity": 72}], error=True)
+    assert "unverified" in result and exchange.call_count == 1
+
+
 def test_targeted_check_counts_without_copying_notes_or_moving_transport(monkeypatch):
     seen = []
     def read(cmd, p):
@@ -66,6 +77,21 @@ def test_empty_slot_skips_automation_report(monkeypatch):
                   envelopes=[[0, [], 0, [[.5, .25]]]])
     assert "skipped envelope" in result["issues"][1][-1]
     assert sender.call_count == 3
+
+
+@pytest.mark.parametrize("playing,beat,state", [
+    (True, 0., "stationary"), (True, .45, "moving"), (False, 0., "changed"),
+])
+def test_start_probes_the_audio_clock_without_repeating_play(monkeypatch, playing, beat, state):
+    exchange = Mock(side_effect=[{"is_playing": True},
+                                 dict(is_playing=True, current_song_time=0.),
+                                 dict(is_playing=playing, current_song_time=beat)])
+    monkeypatch.setattr(live9, "_exchange", exchange)
+    result = call("playback", action="start")
+    assert result["is_playing"] is playing and result["transport"] == state
+    assert ("Audio Preferences" in result.get("warning", "")) == (state == "stationary")
+    assert [c.args[0] for c in exchange.call_args_list] == [
+        "start_playback", "get_session_info", "get_session_info"]
 
 
 def test_first_inspection_read_reconnects_once_but_edit_preflight_never_retries(monkeypatch):

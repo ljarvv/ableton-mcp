@@ -2,15 +2,29 @@
 
 ## Production update 1.11.0-live9
 
-**Real Live 9.7.7 on Windows** — A Codex client used the project’s `ableton9` server over MCP stdio to inspect a 15-track Set. Live was running its cached 1.10.0 script with Python 2.7.12. The server identified the old script, limited this connection to inspection and previews, and withheld all five new commit tokens. The running Set was left alone.
+**Real Live 9.7.7 on Windows** — The installed Control Surface reported 1.11.0 and Python 2.7.12. Its file matched the checkout. Codex used the project’s `ableton9` MCP server for all Live reads, edits and playback tests. The starting Set had four empty tracks. Tests used new tracks only. No mouse, keyboard or window automation was used.
+
+| Test in the disposable Set | Observed result |
+|---|---|
+| Instrument creation and sound design | Loaded Analog with Chorus and Reverb, a British Vintage kit with 32 populated pads, a Tension guitar with Phaser and Ping Pong Delay, and an electric bass. Verified device controls, volume, panning and sends. Browsed nested racks, read EQ Eight and adjusted a hi-hat chain. |
+| MIDI performance | Wrote 69 notes across four tracks, humanized keys, guitar, bass and drums, then checked the resulting performances. Guitar gaps dropped from eight to four. A separate variation had 72 notes. Copied drum notes, changed hat velocities, appended four tambourine hits and confirmed the source notes stayed intact. |
+| Automation | Verified 18 step midpoints across seven Session envelopes, including two devices with the same Dry/Wet parameter name, pan and a return send. Verified two more on the drum variation. The source send curve kept its original sampled values. Previews now distinguish device paths and parameter indices. |
+| Playback | Copied all four original clips onto fresh Arrangement tracks at beat zero. With ASIO active, the beat advanced and all four tracks and master returned nonzero meters during separate Arrangement and Session runs. All four Session clip flags were playing after a scene launch. Stopped playback and restored Arrangement playback through MCP. |
+| Disabled audio | With no output device, Live acknowledged Play but stayed at beat zero. The updated server flagged a stationary clock. A stopped seek also failed readback and reported rollback. Check the audio driver before assuming that a Play response means sound. |
+| Edit guards | A changed Phaser value invalidated a preview. The server rejected a stale append key and occupied Session slots. Starting playback between bass preflight and the edit blocked the write. All eight original bass notes were intact before a fresh stopped edit succeeded. Live automatically armed newly loaded tracks, so the mixer now offers explicit stopped-only disarming. |
+| Routing and sampling | Created a muted audio track, set No Input, verified a level in dB and changed Utility gain. A separate muted MIDI track loaded a factory Simpler preset. Read its sample markers, changed retrigger and restored it. |
+| Checkpoints | Verified stopped Session JSON captures before and after work. The final file held 10 tracks, 9 MIDI clips including an empty test clip, 141 notes and zero reported omissions. Fresh MCP reads independently matched the file's pitch, start, duration, velocity and mute fields for every note. |
+| Browser and plug-ins | Discovered a third-party VST and found a drum sample. Live accepted preview and stop requests for the sample. Both program lookup and selection reported unsupported on a device without programs. |
+
+**Limits** — These meter tests demonstrate internal signal. They do not establish speaker output or musical quality. The disposable Set was left stopped without a native save. Live 9 cannot enumerate the timeline here, so playback confirms activity but does not certify identical Arrangement notes or automation curves. No private plug-in window was opened, no actual third-party program was switched, and the sample preview was requested while audio was disabled. Follow the [repeatable checks](production-audit.md#repeatable-checks-in-live-977) for your own setup.
+
+**Earlier compatibility check** — A Codex client used the project’s server to inspect a 15-track Set. Live was running its cached 1.10.0 script with Python 2.7.12. The server identified the old script, limited this connection to inspection and previews, and withheld all five new commit tokens. The running Set was left alone.
 
 - Verified track flags, targeted device lookups, cold and warm browser search, four-track performance analysis, note counts, routing and two sampled automation points.
 - Compared the active Session against a separately saved local .als file. All 5,785 MIDI notes in 64 selected clips matched the corresponding saved timeline clips across pitch, beat position, duration, velocity and mute status. This test covers only the selected placements and MIDI fields.
 - Previewed an instrument track, an existing sound edit, a two-track section, a performance change and a Session automation edit. The playhead was stationary and meters were zero. These checks do not establish audible playback.
 
-**Still needed in Live** — After restarting Live with 1.11.0, use a disposable Set for the [production checks](production-audit.md#repeatable-checks-in-live-977). Device loading, actual commits, checkpoint capture, timeline copying and playback on this new host remain unverified in the application. The checks below cover the installed code with simulated Live objects.
-
-**Automated tests** — 618 tests passed on Windows. A separate CPython 2.7.18 loopback smoke test exercised 11 commands including UTF-8, stale targets, strict snapshots, framed errors, port recovery and shutdown. The Python 3 stdio test executed a two-track commit, appended a note, rejected a stale key, verified seven notes and checked a Unicode checkpoint in an isolated directory. A second Codex connection to the installed script on a private test port ran the documented two-track example on fake tracks, verified 24 notes and recorded each step. No actual Live port or music files are used for these write tests.
+**Automated tests** — 626 tests passed on Windows. A separate CPython 2.7.18 loopback smoke test exercised 11 commands including UTF-8, stale targets, strict snapshots, framed errors, port recovery and shutdown. The Python 3 stdio test executed a two-track commit, appended a note, rejected a stale key, verified seven notes and checked a Unicode checkpoint in an isolated directory. A second Codex connection to the installed script on a private test port ran the documented two-track example on fake tracks, verified 24 notes and recorded each step. No actual Live port or music files are used for these simulated tests.
 
 Run the optional tests with a local test interpreter. Live's bundled interpreter is separate.
 
@@ -26,7 +40,7 @@ These are text tokens measured with tiktoken 0.14.0 and `o200k_base`. The catalo
 
 | Measurement | Result |
 |---|---|
-| Catalog before and after | 5,521 tokens for 37 tools and 5,772 for 45 tools. Redundant schema titles and null defaults were removed. |
+| Catalog before and after | 5,521 tokens for 37 tools and 5,785 for 45 tools. Redundant schema titles and null defaults were removed. |
 | Overview of 15 tracks | 268 tokens including the Session count label and active mute, solo and arm flags where present. |
 | Synth control search | 199 tokens with ranges and edit information, 69 with `brief=true`. |
 | Kit search | 38 tokens cold or warm. One pair on the same connection took 875 ms and 219 ms. |

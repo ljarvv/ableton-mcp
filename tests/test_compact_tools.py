@@ -92,6 +92,7 @@ def test_failed_seek_retains_rollback_status_and_never_moves_again(monkeypatch, 
     monkeypatch.setattr(live9, "_exchange", exchange)
     result = call("arrangement", action="seek", beat=4, error=True)
     assert "get_session_info" in result and "rollback_complete" in result
+    assert "Audio Preferences" in result
     assert ("4.001" in result) is restored
     exchange.assert_called_once_with("set_current_song_time", {"time": 4})
 
@@ -137,7 +138,7 @@ def test_paged_note_edit_stale_key_returns_tool_error_without_replay(host):
     assert first["count"] == 2 and second["notes"] == [[1, 62, 7.5, .5, 80, True]]
     assert first["edit_key"] == second["edit_key"] and "next_offset" not in second
     edit = dict(target, edit_key=second["edit_key"], notes=[dict(note_id=1, velocity=83)])
-    assert call("modify_notes", **edit) == dict(target, modified=1)
+    assert call("modify_notes", **edit) == dict(target, modified=1, verified=True)
     assert host.clip.rows[1][3] == 83
     error = call("modify_notes", error=True, **edit)
     assert "stale" in error and "get_notes" in error
@@ -170,6 +171,20 @@ def test_mixer_read_is_pure_and_zero_false_survive_compaction(host):
     args = host.calls[-1][1]
     assert args["expected_mixer"] == {"mute": True, "panning": .25, "sends": {"0": .3}}
     assert args["expected_return_ids"]["0"]
+
+
+def test_disarm_is_stopped_only_and_never_arms_a_track(host):
+    host.track.can_be_armed = host.track.arm = True
+    host.inst._song.is_playing = True
+    assert "Stop playback" in call("mixer", track_index=0, disarm=True, error=True)
+    assert host.track.arm is True
+    host.inst._song.is_playing = False
+    assert call("mixer", track_index=0, disarm=True)["armed"] is False
+    assert host.track.arm is False
+    assert host.calls[-1][1]["expected_mixer"] == {"arm": True}
+    assert call("mixer", track_index=0, disarm=True)["armed"] is False
+    assert host.calls[-1][0] == "get_mixer_state"
+    assert "regular tracks" in call("mixer", track_index=0, track_type="master", disarm=True, error=True)
 
 
 def test_wrong_script_blocks_first_edit_and_disconnects(monkeypatch):

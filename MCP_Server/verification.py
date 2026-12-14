@@ -6,6 +6,18 @@ from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import StrictInt
 
 
+def transport(start, end):
+    """Live can report Play even while its audio engine is disabled."""
+    if start["is_playing"] != end["is_playing"]:
+        return {"transport": "changed"}
+    if not end["is_playing"]:
+        return {"transport": "stopped"}
+    if end["current_song_time"] == start["current_song_time"]:
+        return dict(transport="stationary",
+                    warning="Play is on but the beat stayed fixed. Check Audio Preferences and external sync.")
+    return {"transport": "moving"}
+
+
 def _index(value):
     return type(value) is int and value >= 0
 
@@ -96,10 +108,8 @@ def register(mcp, send, compact):
             tracks.append([index, r["name"], count, [d["name"] for d in r["devices"][:12]],
                            len(r["devices"]), flags, round(meter, 5) if meter is not None else None])
         end = await send("get_session_info")
-        state = ("stopped" if not start["is_playing"] and not end["is_playing"] else
-                 "changed" if start["is_playing"] != end["is_playing"] else
-                 "stationary" if end["current_song_time"] == start["current_song_time"] else "moving")
         return compact(columns="track,name,session_notes,devices_first12,total,flags,meter",
-                       tracks=tracks, clip_index=clip_index, transport=state, issues=issues,
+                       tracks=tracks, clip_index=clip_index, issues=issues, **transport(start, end),
+                       master_meter=end.get("master_track", {}).get("output_meter_level") if end["is_playing"] else None,
                        envelope_samples=sampled or None, routing=routes or None,
                        route_columns="in,out,channel" if routes else None)

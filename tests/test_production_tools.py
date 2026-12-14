@@ -199,6 +199,8 @@ def test_automation_batch_and_confirmed_timeline_copy(band):
     _clip(band.other)
     env = [ENV, dict(ENV, track_index=1)]
     plan = call(AUTO, envelopes=env, arrangement_beat=32, destination_confirmed=True)
+    assert plan["envelopes"][0][:4] == [0, 0, ENV["device_path"], ENV["parameter_index"]]
+    assert plan["columns"] == "track,slot,device_path,param,name,steps"
     assert not clip.automation_envelope(band.track.devices[0].parameters[1]).steps
     result = call(AUTO, commit=plan["commit"])
     assert result["verified_midpoints"] == 6 and result["copies_accepted"] == [0, 1]
@@ -246,6 +248,23 @@ def test_transport_started_after_preview_blocks_edits(band, attribute):
     assert all(c.startswith("get_") for c, _ in band.calls)
     setattr(band.inst._song, attribute, False)
     assert call(AUTO, commit=plan["commit"])["verified_midpoints"] == 3
+
+
+def test_play_started_at_humanize_callback_reports_no_write(band, monkeypatch):
+    clip = _clip(band.track)
+    original = list(clip.rows)
+    plan = call(HUMAN, track_index=0, clip_index=0, style="bass")
+    exchange = live9._exchange
+
+    def play(command, params):
+        if command == "modify_notes":
+            band.inst._song.is_playing = True
+        return exchange(command, params)
+
+    monkeypatch.setattr(live9, "_exchange", play)
+    error = call(HUMAN, commit=plan["commit"], error=True)
+    assert "No notes changed" in error and "partial" not in error
+    assert clip.rows == original and not clip.replacements
 
 
 def test_transport_guard_still_applies_after_preflight(band, monkeypatch):

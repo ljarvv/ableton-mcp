@@ -165,10 +165,64 @@ def test_preset_discovery_confirmation_and_stale_guard(host):
     assert "replace_patch" in host.call("select_plugin_preset", **edit, error=True)
     assert host.dev.selected_preset_index == 0
     edit["replace_patch"] = True
-    assert host.call("select_plugin_preset", **edit)["selected"] == 1
+    selected = host.call("select_plugin_preset", **edit)
+    assert selected["selected"] == 1 and selected["verified"] is True
     assert "stale" in host.call("select_plugin_preset", **edit, error=True)
     del host.dev.presets
     assert "unsupported" in host.call("plugin_presets", **host.target, error=True)
+
+
+def test_only_exposed_program_is_not_an_alternative(host):
+    host.dev.presets = [""]
+    for query in ("", "nothing"):
+        result = host.call("plugin_presets", **host.target, query=query)
+        assert result["count"] == 1 and result["switchable"] is False
+        assert "edit_key" not in result
+    host.dev.presets = ["", "", "Room"]
+    result = host.call("plugin_presets", **host.target, query="Room", limit=1)
+    assert result["presets"] == [[2, "Room"]] and result["count"] == 3
+    edit = dict(host.target, edit_key=result["edit_key"], preset_index=1, preset_name="", replace_patch=True)
+    assert host.call("select_plugin_preset", **edit)["verified"] is True
+    edit["edit_key"] = host.call("plugin_presets", **host.target)["edit_key"]
+    same = host.call("select_plugin_preset", **edit)
+    assert same["changed"] is False and "Already selected" in same["reason"]
+
+
+@pytest.mark.parametrize("fault", ["device", "name", "timeout"])
+def test_program_confirmation_does_not_replay_or_trust_mismatched_readback(host, monkeypatch, fault):
+    read = host.call("plugin_presets", **host.target)
+    exchange = live9._exchange
+    calls = []
+
+    def intercept(command, params):
+        calls.append(command)
+        if command == "get_plugin_presets":
+            assert params["offset"] == params["limit"] == 1
+            if fault == "timeout":
+                raise TimeoutError("program read timed out")
+        result = exchange(command, params)
+        if command == "get_plugin_presets":
+            if fault == "name":
+                result["presets"][0][1] = "Unexpected"
+            else:
+                result["edit_key"][1] = "different device"
+        return result
+
+    monkeypatch.setattr(live9, "_exchange", intercept)
+    error = host.call("select_plugin_preset", **host.target, edit_key=read["edit_key"], preset_index=1,
+                      preset_name="Düsseldorf", replace_patch=True, error=True)
+    assert "readback" in error and "before retrying" in error
+    assert calls == ["set_plugin_preset", "get_plugin_presets"]
+    assert host.dev.selected_preset_index == 1
+
+
+def test_on_off_only_hint_does_not_mistake_a_filtered_page_for_a_device(host):
+    host.gain.name = "Device On"
+    for brief in (True, False):
+        host.dev.parameters = [host.gain, host.mode]
+        assert "hint" not in host.call("get_device_parameters", **host.target, brief=brief, limit=1)
+        host.dev.parameters = [host.gain]
+        assert "Configure" in host.call("get_device_parameters", **host.target, brief=brief)["hint"]
 
 
 def test_automation_roundtrip_midpoints_and_partial_failures(host):

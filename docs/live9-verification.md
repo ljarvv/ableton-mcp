@@ -1,5 +1,19 @@
 # Live 9 verification
 
+## Third-party plug-in checks with 1.11.0-live9
+
+Codex used the configured Live 9 profile in a stopped, disposable Live 9.7.7 Set on Windows. Only new test tracks were used. These checks measured what Live reported over MCP. They did not audition the effects.
+
+| Real plug-in check | Result |
+|---|---|
+| Signalizer x64 | Loaded two instances, one by browser URI on a muted audio track and one by exact path after Simpler on a muted MIDI track. Live identified the VST as a plug-in device. |
+| Signalizer parameters | Live exposed only Device On. Static off and on edits succeeded. A Session clip alternated on, off, on and off. Separate readback matched all four values at beats 1, 3, 5 and 7. This covers bypass automation only. |
+| Signalizer programs | Live returned one unnamed slot. Selecting that same index left it unchanged. The server now flags a single slot as unavailable for switching and omits the edit key. |
+
+**Automated coverage** included 631 passing tests and two separate Python 2.7.18 checks with a simulated Live host. A real MCP client connected over stdio to the server, which contacted the simulated Remote Script over loopback. It selected a Unicode program name and rejected an outdated selection. Tests also cover an unexpected name, a changed device and a readback timeout. An uncertain selection is never replayed automatically.
+
+**Tool counts** were measured via MCP registration with SDK 1.30.0 and `o200k_base`. The upstream [b13266a](https://github.com/ahujasid/ableton-mcp/tree/b13266a772236970ee9b8b7610cbaae58e11863f) catalog had 64 names and 12,187 tokens. The optional full profile had the same 64 names and 12,195 tokens. The configured Live 9 profile had 45 names and 5,787 tokens. These are compact JSON tool definitions with null fields excluded. See the [offline comparison](../README.md#comparing-tool-counts) to repeat the local counts.
+
 ## Production update 1.11.0-live9
 
 **Real Live 9.7.7 on Windows** — The installed Control Surface reported 1.11.0 and Python 2.7.12. Its file matched the checkout. Codex used the project’s `ableton9` MCP server for all Live reads, edits and playback tests. The starting Set had four empty tracks. Tests used new tracks only. No mouse, keyboard or window automation was used.

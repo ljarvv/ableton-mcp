@@ -422,16 +422,20 @@ async def get_device_parameters(track_index: int, device_index: int = 0, offset:
     r = await send("get_parameter_page", track_index=track_index, device_index=device_index, offset=offset,
                    limit=limit, query=query, track_type=track_type, device_path=device_path)
     studio.observe_parameters(r, offset=offset, query=query)
+    # An empty filtered page alone cannot establish which controls are exposed.
+    hint = None
+    if r["count"] == 1 and r["parameters"] and r["parameters"][0]["name"] == "Device On":
+        hint = "Only Live's on/off switch is exposed. For a plug-in, check Configure in Live."
     if brief:
         return compact(device=r["device"], count=r["count"], columns="index,name,display",
                        parameters=[[p["index"], p["name"], p["display"]] for p in r["parameters"]],
-                       next_offset=r.get("next_offset"))
+                       next_offset=r.get("next_offset"), hint=hint)
     keys = ("index", "name", "value", "min", "max", "display", "enabled", "quantized")
     return compact(device=r["device"], count=r["count"], columns=",".join(keys) + ",automation",
                    edit_key=[r["track_id"], r["device_id"]], choices=r.get("choices"),
                    choices_truncated=r.get("choices_truncated"),
                    parameters=[[p[k] for k in keys] + [p.get("automation")] for p in r["parameters"]],
-                   next_offset=r.get("next_offset"))
+                   next_offset=r.get("next_offset"), hint=hint)
 
 
 @mcp.tool()

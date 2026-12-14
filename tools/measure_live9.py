@@ -1,4 +1,4 @@
-"""Read-only tool response comparison on one Session clip and device."""
+"""Count both local MCP catalogs offline, or compare read-only replies on a Session clip."""
 import argparse
 import asyncio
 import json
@@ -18,7 +18,17 @@ async def measure(track_index, clip_index, device_index):
             return len(tokenizer.encode_ordinary(message))
         return len(message.encode("utf-8"))
 
-    print("o200k_base tokens" if tokenizer else "UTF-8 bytes", "(full -> compact)")
+    unit = "o200k_base tokens" if tokenizer else "UTF-8 bytes"
+    if track_index is None:
+        # Registration and catalog discovery only. Never start a server lifespan,
+        # invoke a tool or try to connect to Live for this comparison.
+        from MCP_Server import server
+        for profile, mcp in (("Full", server.mcp), ("Live 9", live9.mcp)):
+            tools = await mcp.list_tools()
+            catalog = [t.model_dump(mode="json", exclude_none=True) for t in tools]
+            print(profile, len(catalog), "tools,", size(json.dumps(catalog, separators=(",", ":"))), unit)
+        return
+    print(unit, "(full -> compact)")
     tools = await live9.mcp.list_tools()
     catalog = [t.model_dump(mode="json", exclude_none=True) for t in tools]
     print(len(tools), "tool definitions", size(json.dumps(catalog, separators=(",", ":"))))
@@ -50,10 +60,13 @@ async def measure(track_index, clip_index, device_index):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("track", type=int)
+    parser.add_argument("track", type=int, nargs="?")
+    parser.add_argument("--catalog-only", action="store_true", help="Count both tool catalogs without Live")
     parser.add_argument("--clip", type=int, default=0)
     parser.add_argument("--device", type=int, default=0)
     args = parser.parse_args()
+    if args.catalog_only != (args.track is None):
+        parser.error("Provide either a track index or --catalog-only")
     try:
         asyncio.run(measure(args.track, args.clip, args.device))
     finally:

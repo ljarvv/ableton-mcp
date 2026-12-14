@@ -47,6 +47,13 @@ Song.tracks = [Track(), Track()]
 for track, name in zip(Song.tracks, ('Drums', 'Keys')):
     track.name, track.clip_slots = name, [EmptySlot()]
 
+class Plugin(object):
+    name, class_name = "Test VST", "PluginDevice"
+    presets = [u"Init", u"D\u00fcsseldorf", u"Delay"]
+    selected_preset_index = 0
+    parameters = []
+
+Song.tracks[1].devices = [Plugin()]
 surface = bridge.create_instance(None)
 stop = threading.Event()
 def wait_for_eof():
@@ -86,6 +93,14 @@ async def exercise(port, home, marker):
         if song.get("name") != marker or song["tracks"] != 2 or not info["python"].startswith("2.7."):
             raise RuntimeError("Refusing edits outside the isolated two-track stub")
         assert "update_available" not in info
+        plugin = dict(track_index=1, device_path=[0])
+        programs = await call("plugin_presets", **plugin, query="Düss", limit=1)
+        assert programs["count"] == 3 and programs["presets"] == [[1, "Düsseldorf"]]
+        edit = dict(**plugin, edit_key=programs["edit_key"], preset_index=1,
+                    preset_name="Düsseldorf", replace_patch=True)
+        selected = await call("select_plugin_preset", **edit)
+        assert selected["verified"] and selected["selected"] == 1
+        assert "stale_target" in await call("select_plugin_preset", error=True, **edit)
         lead = "Café 音"
         plan = await call("write_arrangement_section", clip_index=0, beats=4., parts=[
             dict(track_index=0, name="Drums", lanes={"38": "X..."}),
@@ -147,7 +162,7 @@ def main():
                     raise
             assert stub.returncode == 0
     print(f"PASS stdio -> TCP -> Python {version} (stub Live), two-track commit, guarded append, "
-          "stale key rejected, 7 notes verified, Unicode checkpoint")
+          "stale key rejected, 7 notes verified, Unicode checkpoint and preset switch")
 
 
 if __name__ == "__main__":

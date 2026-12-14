@@ -55,6 +55,12 @@ args = ["-I", "-m", "MCP_Server.live9"]
 
 Use one client at a time to avoid conflicting edits. The isolated interpreter imports this editable checkout even when the client starts in another folder. A generic `uvx ableton-mcp` command would fetch the original package.
 
+### Comparing tool counts
+
+The configured server exposes **45 Live 9 tools**. The [upstream version used for this fork](https://github.com/ahujasid/ableton-mcp/tree/b13266a772236970ee9b8b7610cbaae58e11863f) registered **64**. The optional full profile in this checkout retains all 64 upstream tool names. These are two alternative catalogs for one local Live bridge. The Live 9 profile groups related commands such as play and stop, adds production tools and leaves out recording, analytics and some newer Live functions. Having a name in the full catalog does not establish Live 9 support.
+
+To compare both catalogs offline, run `.\.live9\Scripts\python.exe -I tools\measure_live9.py --catalog-only` in the checkout. It reports UTF-8 bytes by default, or tokens if the optional development tokenizer is available.
+
 ## Try these prompts
 
 - “In my disposable Set, find an analog keyboard and a vintage kit. Preview a quiet two-bar groove with loose hats and gently rolled minor ninths on two new tracks. Show me the plan before writing anything.”
@@ -85,6 +91,16 @@ Use one MCP connection throughout. Ask for a preview, then approve that exact pl
 Keep the Set still during edits. A sequence of Live actions can finish partway. If it stops, check the reported step and inspect the affected tracks before trying again. The server will never repeat the edit automatically. See the [worked example and safeguards](docs/production-audit.md#production-tools-in-1110).
 
 ## What works
+
+### Testing a third-party effect
+
+1. Use `browse` with `path="plugins"` or `find_sound` with the plug-in folder and name. Live must already list the device. Refresh searches after rescanning. Use a fresh, muted test track and keep Hot-Swap off.
+2. Use `load_instrument_or_effect` with the exact URI or path. Confirm its device index with `list_devices`. Loading may open the plug-in's window according to Live's own preferences.
+3. Use `plugin_presets` for the programs that Live exposes. A single unnamed slot does not offer a different sound. With multiple programs, supply the returned edit key, exact program name and index to `select_plugin_preset`. Approve `replace_patch` only if it is safe to discard current patch edits. A change is confirmed by checking the same device, program index and name after loading.
+4. Inspect `get_device_parameters` again after a change. If only **Device On** appears, only bypass is exposed. Use [Live’s Configure mode](https://help.ableton.com/hc/en-us/articles/209073089-Saving-plug-in-parameter-configurations) to expose controls the plug-in supports, then query again. The plug-in's private preset menu may differ from the programs Live reports.
+5. To test a knob on a Session MIDI clip, load an instrument followed by the effect on a fresh MIDI track. Preview `automate_section` using the effect’s path, parameter index and raw range. Confirm overwrites only for disposable curves. Check the resulting values with `get_clip_automation` or `verify_production`.
+
+### Tool reference
 
 | Task | Default tools and behavior |
 |---|---|

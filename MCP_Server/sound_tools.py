@@ -50,21 +50,44 @@ def register(mcp, send, compact):
     @mcp.tool()
     async def plugin_presets(track_index: StrictInt, device_path: list[StrictInt], query: str = "",
                              track_type: TrackType = "track", offset: int = 0, limit: int = 12):
-        """Search exposed plug-in programs [index,name]. Follow next_offset even on empty pages."""
-        return compact(**await send("get_plugin_presets", track_index=track_index, track_type=track_type,
-                                    device_path=device_path, query=query, offset=offset, limit=limit))
+        """List programs exposed to Live [index,name]. Follow next_offset. A single slot has no alternative."""
+        page = await send("get_plugin_presets", track_index=track_index, track_type=track_type,
+                          device_path=device_path, query=query, offset=offset, limit=limit)
+        # A blank placeholder is not a preset bank. Use the full count even
+        # when a query or page limit reduces the number of visible results.
+        if page["count"] < 2:
+            page.pop("edit_key", None)
+            page.update(switchable=False, reason="No alternate program exposed to Live. Check device parameters.")
+        return compact(**page)
 
     @mcp.tool()
     async def select_plugin_preset(track_index: StrictInt, device_path: list[StrictInt],
                                    edit_key: list[str | StrictInt], preset_index: StrictInt, preset_name: str,
                                    replace_patch: StrictBool = False, track_type: TrackType = "track"):
-        """Use plugin_presets edit_key, index and exact name. Set replace_patch only with permission to lose current patch edits."""
+        """Use plugin_presets edit_key, index and exact name. replace_patch needs permission. Verifies the new program."""
         if len(edit_key) != 3 or type(edit_key[2]) is not int:
             raise ToolError("Pass the edit_key from plugin_presets")
-        return compact(**await send("set_plugin_preset", track_index=track_index, track_type=track_type,
-                                    device_path=device_path, target_id=edit_key[0], device_id=edit_key[1],
-                                    expected_index=edit_key[2], preset_index=preset_index, preset_name=preset_name,
-                                    replace_patch=replace_patch))
+        if not replace_patch:
+            raise ToolError("Changing programs replaces the current patch. Confirm replace_patch first.")
+        if preset_index < 0:
+            raise ToolError("Use a nonnegative preset index from plugin_presets")
+        target = dict(track_index=track_index, track_type=track_type, device_path=device_path,
+                      target_id=edit_key[0], device_id=edit_key[1])
+        result = await send("set_plugin_preset", **target, expected_index=edit_key[2],
+                            preset_index=preset_index, preset_name=preset_name, replace_patch=True)
+        if result.get("changed") is False and preset_index == edit_key[2]:
+            return compact(**result, reason="Already selected. No switch made.")
+        # Check the program on the same device after the host acknowledges
+        # selection. Never repeat a write if readback fails.
+        try:
+            check = await send("get_plugin_presets", **target, offset=preset_index, limit=1)
+        except ToolError as error:
+            raise ToolError(f"Program readback failed. Inspect before retrying. {error}") from error
+        if (result.get("changed") is not True or result.get("selected") != preset_index
+                or check.get("edit_key") != [*edit_key[:2], preset_index]
+                or check.get("presets") != [[preset_index, preset_name]]):
+            raise ToolError("Program readback differs. Inspect plugin_presets before retrying.")
+        return compact(**result, verified=True)
 
     @mcp.tool()
     async def get_clip_automation(track_index: StrictInt, clip_index: StrictInt, device_path: list[StrictInt],

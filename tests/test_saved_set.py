@@ -4,7 +4,7 @@ import gzip
 import pytest
 
 from MCP_Server import saved_set
-from tests.test_compact_tools import call
+from tests.test_compact_tools import call, host
 
 SET = """<Ableton Creator="Ableton Live 9.7.7"><LiveSet>
 <Tracks><ReturnTrack/><AudioTrack><Name><EffectiveName Value="Vox"/></Name>
@@ -51,6 +51,29 @@ def test_saved_file_constraints_and_invalid_content(tmp_path, monkeypatch):
     assert "64 MiB" in call("saved_arrangement", path=str(path), error=True)
 
 
+def test_compare_saved_midi_checks_velocity_mute_and_placement(tmp_path, host):
+    path = tmp_path / "check.als"
+    track = """<MidiTrack><DeviceChain><MainSequencer><ClipTimeable><ArrangerAutomation><Events>
+    <MidiClip><CurrentStart Value="4"/><Notes><KeyTracks>
+    <KeyTrack><MidiKey Value="60"/><Notes><MidiNoteEvent Time="4.5" Duration="0.25"
+       Velocity="98" IsEnabled="true"/></Notes></KeyTrack>
+    <KeyTrack><MidiKey Value="62"/><Notes><MidiNoteEvent Time="7.5" Duration="0.5"
+       Velocity="80" IsEnabled="false"/></Notes></KeyTrack>
+    </KeyTracks></Notes></MidiClip></Events></ArrangerAutomation></ClipTimeable></MainSequencer>
+    </DeviceChain></MidiTrack>"""
+    blob = gzip.compress(SET.replace("<Tracks>", "<Tracks>" + track).encode())
+    path.write_bytes(blob)
+    report = call("saved_arrangement", path=str(path), compare=[[0, 0, 4], [0, 0, 8]])
+    assert report["matched_notes"] == 2 and report["matched_clips"] == 1
+    assert report["issues"][0][0] == [0, 0, 8]
+    assert all(cmd.startswith("get_") for cmd, _ in host.calls)
+    for changed in ((60, 4.5, .25, 97, False), (60, 4.5, .25, 98, True)):
+        host.track.clip_slots[0].clip.rows[0] = changed
+        assert call("saved_arrangement", path=str(path), compare=[[0, 0, 4]])["matched_notes"] == 0
+    assert "1–16" in call("saved_arrangement", path=str(path), compare=[[0, -1, 4]], error=True)
+    assert path.read_bytes() == blob
+
+
 def test_session_checkpoint_is_separate_verified_and_never_overwrites(tmp_path, monkeypatch):
     import json
     from pathlib import Path
@@ -61,6 +84,8 @@ def test_session_checkpoint_is_separate_verified_and_never_overwrites(tmp_path, 
                     {"has_clip": True, "clip": {"notes": [{"pitch": 48}]}}]}]}
     def read(command, params):
         assert command in ("get_session_info", "get_session_snapshot")
+        if command == "get_session_snapshot":
+            assert params["strict"] is True
         return snapshot if command == "get_session_snapshot" else snapshot["session"]
 
     monkeypatch.setattr(live9, "_exchange", read)
@@ -70,6 +95,16 @@ def test_session_checkpoint_is_separate_verified_and_never_overwrites(tmp_path, 
     second = call("save_checkpoint", label="Band")
     assert first["notes"] == first["tracks"] == first["clips"] == 1
     assert first["checkpoint"] != second["checkpoint"]
+    assert first["status"] == "unverified" and "UNVERIFIED" in first["checkpoint"]
     assert json.loads(Path(first["checkpoint"]).read_text(encoding="utf8")) == snapshot
+    snapshot.update(strict=True, omissions=["instrument rack"], omission_count=1)
+    assert "Incomplete strict" in call("save_checkpoint", error=True)
+    snapshot.update(set_id="set", include_notes=True, include_params=True)
+    partial = call("save_checkpoint", label="Band")
+    assert partial["status"] == "partial" and partial["omissions"] == 1 and "PARTIAL" in partial["checkpoint"]
+    snapshot.update(omissions=[], omission_count=0)
+    assert call("save_checkpoint", label="Band")["status"] == "checked"
+    snapshot["tracks"][0]["clip_slots"][0]["clip"].update(is_midi_clip=True, note_count=2)
+    assert "Incomplete MIDI" in call("save_checkpoint", error=True)
     snapshot["session"]["is_playing"] = True
     assert "Stop playback" in call("save_checkpoint", error=True)

@@ -65,6 +65,15 @@ def test_audio_import_can_reply_after_fifteen_seconds():
     assert connection.send_command("create_audio_clip") == {"complete": True}
 
 
+@pytest.mark.parametrize("strict,timeout", [(True, 65.), (False, 10.)])
+def test_strict_checkpoint_has_time_for_multiple_display_ticks(strict, timeout):
+    sock = ResponseSocket([response_bytes({"strict": strict})])
+    sock.response_delay = 60. if strict else 0.
+    connection = AbletonConnection("localhost", 9877, sock=sock)
+    assert connection.send_command("get_session_snapshot", {"strict": strict}) == {"strict": strict}
+    assert sock.timeout == timeout
+
+
 def test_response_split_inside_utf8_character_is_received():
     payload = response_bytes({"name": "café"})
     split = payload.index(b"\xc3") + 1
@@ -150,3 +159,49 @@ def test_command_error_keeps_socket_for_next_request():
         connection.send_command("set_tempo")
     assert not sock.closed
     assert connection.send_command("get_session_info") == {"tempo": 120}
+
+
+@pytest.mark.parametrize("framed", [False, True])
+def test_fragmented_large_reply_parsed_once_with_or_without_handshake(framed, monkeypatch):
+    from MCP_Server import bridge
+    handshake = {"response_frame": "lf"} if framed else {}
+    expected = {"entries": [{"name": 'Escaped }\\"{ 東京\nline'}] * 1800}
+    frame = response_bytes(expected)
+    sock = ResponseSocket([response_bytes(handshake)] + [frame[k:k + 37] for k in range(0, len(frame), 37)]
+                          + ([b"\n"] if framed else []))
+    connection = AbletonConnection("localhost", 9877, sock=sock)
+    connection.send_command("get_script_info")
+    parses = []
+    parse = json.loads
+    def loads(text):
+        if isinstance(text, str):
+            parses.append(len(text))
+        return parse(text)
+    monkeypatch.setattr(bridge.json, "loads", loads)
+    assert connection.send_command("get_session_snapshot") == expected
+    assert len(parses) == 1
+    assert ("response_frame" in sock.commands[-1]) == framed
+    connection.disconnect()
+    assert not connection._response_lf
+
+
+def test_negotiated_framing_rejects_unsolicited_trailing_data():
+    sock = ResponseSocket([response_bytes({"response_frame": "lf"}), response_bytes({}) + b"\n{}"])
+    connection = AbletonConnection("localhost", 9877, sock=sock)
+    connection.send_command("get_script_info")
+    with pytest.raises(Exception, match="Unexpected data"):
+        connection.send_command("get_session_info")
+    assert sock.closed and not connection._response_lf
+
+
+def test_negotiated_error_consumes_terminator_before_next_success():
+    from MCP_Server.bridge import AbletonCommandError
+    payload = json.dumps({"status": "error", "message": "Erreur Café 音"},
+                         ensure_ascii=False).encode("utf-8")
+    sock = ResponseSocket([response_bytes({"response_frame": "lf"}), payload, b"\n", response_bytes({}) + b"\n"])
+    connection = AbletonConnection("localhost", 9877, sock=sock)
+    connection.send_command("get_script_info")
+    with pytest.raises(AbletonCommandError, match="Erreur Café 音"):
+        connection.send_command("get_session_snapshot", {"strict": True})
+    assert connection.send_command("get_session_info") == {}
+    assert not sock.closed and connection._response_lf

@@ -122,11 +122,12 @@ def test_cached_non_folder_query_root_uses_bounded_page_fallback(monkeypatch):
 def test_notes_batch_is_one_write_and_preserves_precision(host):
     target = dict(track_index=0, clip_index=0)
     rows = [[63, 5 + 1/3, 1/6, 99], [64, 6.5, .5, 87, True]]
-    assert call("add_notes_to_clip", notes=rows, **target) == dict(target, added=2)
-    assert [name for name, params in host.calls] == ["add_notes_to_clip"]
+    key = call("get_notes", limit=1, **target)["edit_key"]
+    assert call("add_notes_to_clip", notes=rows, edit_key=key, **target) == dict(target, added=2, verified=True)
+    assert [name for name, params in host.calls] == ["get_notes", "add_notes_to_clip"]
     assert host.clip.rows[-2:] == [tuple(rows[0] + [False]), tuple(rows[1])]
-    assert "Note 1" in call("add_notes_to_clip", notes=[rows[0], [65]], error=True, **target)
-    assert len(host.calls) == 1
+    assert "Note 1" in call("add_notes_to_clip", notes=[rows[0], [65]], edit_key=key, error=True, **target)
+    assert len(host.calls) == 2
 
 
 def test_paged_note_edit_stale_key_returns_tool_error_without_replay(host):
@@ -154,17 +155,21 @@ def test_parameter_write_reads_only_target_then_sends_guarded_edit(host):
     assert host.calls[-2] == ("get_parameter_page", dict(target, offset=1, limit=1))
     command, params = host.calls[-1]
     assert command == "set_device_parameter_value"
+    assert params["expected_value"] == .625
     assert {"target_id", "device_id", "parameter_id"} <= params.keys()
     assert [param.value for param in host.track.devices[0].parameters] == [.25, .125]
 
 
 def test_mixer_read_is_pure_and_zero_false_survive_compaction(host):
+    host.inst._song.return_tracks = [SimpleNamespace(name="Return A")]
     assert call("mixer", track_index=0)["mute"] is True
     assert host.calls == [("get_mixer_state", {"track_index": 0})]
     result = call("mixer", track_index=0, mute=False, panning=0, sends={"0": 0})
     assert result["mute"] is False and result["panning"] == 0 and result["sends"] == [0]
     assert host.calls[-1][0] == "set_track_mixer"
-    assert set(host.calls[-1][1]) == {"track_index", "target_id", "mute", "panning", "sends"}
+    args = host.calls[-1][1]
+    assert args["expected_mixer"] == {"mute": True, "panning": .25, "sends": {"0": .3}}
+    assert args["expected_return_ids"]["0"]
 
 
 def test_wrong_script_blocks_first_edit_and_disconnects(monkeypatch):

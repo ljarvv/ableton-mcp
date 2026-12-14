@@ -109,15 +109,33 @@ def _pattern(lanes, chords, arp, beats, step, gate, velocity, swing, timing_std,
     return notes
 
 
-async def _target(send, indices):
-    track = await send("get_track_info", track_index=indices["track_index"],
-                       offset=indices["clip_index"], limit=1)
-    _require(track["is_midi_track"], "Select a MIDI track")
-    identity = await send("get_target_identity", **indices, target_id=track["target_id"])
-    clip = track["clip_slots"][0]["clip"] if track["clip_slots"] else None
-    _require(bool(clip) == bool(identity["clip"]), "Slot changed. Preview again.")
+async def _identity(send, indices, set_id, midi=True):
+    identity = await send("get_target_identity", **indices, with_clip_info=True,
+                          **({"set_id": set_id} if set_id else {}))
+    clip = identity["clip"]
+    if "is_midi_track" not in identity:
+        # The 1.10 surface has track/slot/clip identities but no combined metadata.
+        track = await send("get_track_info", track_index=indices["track_index"],
+                           offset=indices["clip_index"], limit=1)
+        slot = track["clip_slots"][0] if track["clip_slots"] else None
+        _require(track["target_id"] == identity["target_id"] and bool(clip) == bool(slot),
+                 "Track or slot changed. Preview again.")
+        identity["is_midi_track"] = track["is_midi_track"]
+        if clip:
+            clip.update(length=slot["clip"]["length"], is_recording=slot["clip"]["is_recording"])
+    if midi:
+        _require(identity["is_midi_track"] and (not clip or clip.get("is_midi_clip", True)),
+                 "Select a MIDI track and MIDI clip")
+    if set_id:
+        _require(not identity.get("is_frozen"), "Unfreeze the target track before editing")
     if clip:
-        _require(not clip["is_recording"], "Stop clip recording before editing notes")
+        _require(not clip.get("is_recording"), "Stop clip recording before continuing")
+    return identity
+
+
+async def _target(send, indices):
+    identity = await _identity(send, indices, None)
+    clip = identity["clip"]
     return identity, clip and clip["length"]
 
 

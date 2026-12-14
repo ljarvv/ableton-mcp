@@ -70,17 +70,24 @@ def register(mcp, send, compact):
     async def get_clip_automation(track_index: StrictInt, clip_index: StrictInt, device_path: list[StrictInt],
                                   parameter_index: StrictInt, beats: list[Any] | None = None):
         """Sample a Session envelope at 1–64 clip beats. Use device_path=[] for mixer (0 volume, 1 pan, 2+ sends). Returns samples and edit_key."""
-        return compact(**await send("get_clip_automation", track_index=track_index, clip_index=clip_index,
-                                    device_path=device_path, parameter_index=parameter_index, beats=beats))
+        send_control = not device_path and parameter_index >= 2
+        r = await send("get_clip_automation", track_index=track_index, clip_index=clip_index,
+                       device_path=device_path, parameter_index=parameter_index, beats=beats,
+                       with_status=True if send_control else None)
+        if send_control and r.get("return_id"):
+            r["edit_key"].append(r.pop("return_id"))
+        return compact(**r)
 
     @mcp.tool()
     async def write_clip_automation(track_index: StrictInt, clip_index: StrictInt, device_path: list[StrictInt],
                                     parameter_index: StrictInt, edit_key: list[str], steps: list[list[Any]],
                                     overwrite: StrictBool = False):
         """Reuse get_clip_automation path, index and edit_key. Insert 1–32 ordered [beat,length,raw_value] steps. Overwrite only with permission. Inspect after errors."""
-        if len(edit_key) != 4:
+        send_control = not device_path and parameter_index >= 2
+        if len(edit_key) != (5 if send_control else 4):
             raise ToolError("Pass the edit_key from get_clip_automation")
         return compact(**await send("write_clip_automation", track_index=track_index, clip_index=clip_index,
                                     device_path=device_path, parameter_index=parameter_index, target_id=edit_key[0],
                                     device_id=edit_key[1], clip_id=edit_key[2], parameter_id=edit_key[3],
-                                    steps=steps, overwrite=overwrite))
+                                    steps=steps, overwrite=overwrite,
+                                    expected_return_id=edit_key[4] if send_control else None))

@@ -1,5 +1,42 @@
 # Live 9 verification
 
+## Production update 1.11.0-live9
+
+**Real Live 9.7.7 on Windows** — A Codex client used the project’s `ableton9` server over MCP stdio to inspect a 15-track Set. Live was running its cached 1.10.0 script with Python 2.7.12. The server identified the old script, limited this connection to inspection and previews, and withheld all five new commit tokens. The running Set was left alone.
+
+- Verified track flags, targeted device lookups, cold and warm browser search, four-track performance analysis, note counts, routing and two sampled automation points.
+- Compared the active Session against a separately saved local .als file. All 5,785 MIDI notes in 64 selected clips matched the corresponding saved timeline clips across pitch, beat position, duration, velocity and mute status. This test covers only the selected placements and MIDI fields.
+- Previewed an instrument track, an existing sound edit, a two-track section, a performance change and a Session automation edit. The playhead was stationary and meters were zero. These checks do not establish audible playback.
+
+**Still needed in Live** — After restarting Live with 1.11.0, use a disposable Set for the [production checks](production-audit.md#repeatable-checks-in-live-977). Device loading, actual commits, checkpoint capture, timeline copying and playback on this new host remain unverified in the application. The checks below cover the installed code with simulated Live objects.
+
+**Automated tests** — 618 tests passed on Windows. A separate CPython 2.7.18 loopback smoke test exercised 11 commands including UTF-8, stale targets, strict snapshots, framed errors, port recovery and shutdown. The Python 3 stdio test executed a two-track commit, appended a note, rejected a stale key, verified seven notes and checked a Unicode checkpoint in an isolated directory. A second Codex connection to the installed script on a private test port ran the documented two-track example on fake tracks, verified 24 notes and recorded each step. No actual Live port or music files are used for these write tests.
+
+Run the optional tests with a local test interpreter. Live's bundled interpreter is separate.
+
+```powershell
+python -m pytest -q
+& C:\Python27\python.exe -B tests\py27_bridge_smoke.py
+.\.live9\Scripts\python.exe -B tests\py27_stdio_smoke.py C:\Python27\python.exe
+```
+
+### Measured costs
+
+These are text tokens measured with tiktoken 0.14.0 and `o200k_base`. The catalog uses compact JSON with SDK 1.30.0. The other rows count one returned MCP text block per call, excluding arguments and protocol framing.
+
+| Measurement | Result |
+|---|---|
+| Catalog before and after | 5,521 tokens for 37 tools and 5,772 for 45 tools. Redundant schema titles and null defaults were removed. |
+| Overview of 15 tracks | 268 tokens including the Session count label and active mute, solo and arm flags where present. |
+| Synth control search | 199 tokens with ranges and edit information, 69 with `brief=true`. |
+| Kit search | 38 tokens cold or warm. One pair on the same connection took 875 ms and 219 ms. |
+| Four-track phrasing report | 109 tokens. |
+| Four-track verification including routing and two envelope samples | 235 tokens. No full snapshot required. |
+
+A simulated two-device patch with volume, pan, mute and one send used six bridge requests for the preview and nine to commit, down from seven and fourteen in the first implementation. Moving the final control checks onto Live's write callback removed redundant requests. Some multi-track operations still need more internal checks than a series of unguarded edits. The assistant sends the musical plan once and receives compact results.
+
+The previous receiver repeatedly decoded an incomplete response. Replaying a captured 2,043,743-byte response in 8 KiB chunks took a median 4,245 ms in the earlier audit. With the negotiated newline boundary, separate repeat runs gave medians of 43.5 and 68.1 ms, including JSON parsing. The legacy response path took 169.7 and 249.8 ms. This isolates local parsing and excludes Live callback time, sockets and file writes. Results vary with machine load.
+
 ## Checkpoints and browser fixes in 1.10.1-live9
 
 The 37-tool server passed **480 automated tests** on Windows, plus the separate CPython 2.7.18 loopback check with a simulated host. The tool definitions use **5,521 tokens** with SDK 1.30.0 and `o200k_base`, about 55% fewer than the upstream 12,187. The installed script matched the checkout. Codex read a simulated Set and found a kit through a non-folder browser root with that installed script on an isolated port. The actual Live process still had 1.10.0 loaded during the following tests.

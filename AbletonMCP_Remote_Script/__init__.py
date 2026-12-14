@@ -62,7 +62,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.10.1-live9"
+SCRIPT_VERSION = "1.11.0-live9"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -308,6 +308,14 @@ def load_safety_config():
 
 
 _WAIT_FOR_TICK = object()
+
+
+def _omitted(report, description):
+    """Keep the count even when only a few examples fit in the reply."""
+    if report is not None:
+        report["omission_count"] += 1
+        if len(report["omissions"]) < 8:
+            report["omissions"].append(description[:160])
 
 
 class DeferredOperation(object):
@@ -715,7 +723,8 @@ class AbletonMCP(ControlSurface):
                         raise ValueError("Expected a JSON command object")
                     response = self._process_command(command, client=client)
                     client.settimeout(COMMAND_TIMEOUT)
-                    client.sendall(json.dumps(response, allow_nan=False, separators=(",", ":")).encode("utf-8"))
+                    payload = json.dumps(response, allow_nan=False, separators=(",", ":")).encode("utf-8")
+                    client.sendall(payload + b"\n" if command.get("response_frame") == "lf" else payload)
                     deadline = _command_clock() + COMMAND_TIMEOUT
                 if not buffer.strip():
                     buffer = b""
@@ -724,7 +733,7 @@ class AbletonMCP(ControlSurface):
             # A partial command expired. Never execute it after its deadline.
             try:
                 client.settimeout(1.0)
-                client.sendall(b'{"status":"error","message":"Incomplete command timed out"}')
+                client.sendall(b'{"status":"error","message":"Incomplete command timed out"}\n')
             except (socket.error, OSError):
                 pass
         except (socket.error, OSError):
@@ -732,7 +741,7 @@ class AbletonMCP(ControlSurface):
         except Exception as error:
             try:
                 client.settimeout(1.0)
-                client.sendall(json.dumps({"status": "error", "message": error_text(error)}).encode("utf-8"))
+                client.sendall(json.dumps({"status": "error", "message": error_text(error)}).encode("utf-8") + b"\n")
             except Exception:
                 pass
         finally:
@@ -742,6 +751,9 @@ class AbletonMCP(ControlSurface):
 
     def _initialize_command_dispatch(self):
         """Called during Live's main-thread control-surface construction."""
+        self._set_id = uuid.uuid4().hex
+        self._set_owner = getattr(self, "_song", None)
+        self._edit_epoch = 0
         self._command_thread = threading.current_thread().ident
         self._command_queue = queue.Queue(maxsize=MAX_PENDING_COMMANDS)
         self._command_lock = threading.Lock()
@@ -856,7 +868,10 @@ class AbletonMCP(ControlSurface):
             return {"status": "error", "message": "Command handoff requires a socket worker"}
         if not isinstance(command, dict):
             return {"status": "error", "message": "Command must be an object"}
-        timeout = LONG_COMMAND_TIMEOUT if command.get("type") == "create_audio_clip" else COMMAND_TIMEOUT
+        params = command.get("params")
+        checkpoint = (command.get("type") == "get_session_snapshot" and isinstance(params, dict)
+                      and params.get("strict") is True)
+        timeout = LONG_COMMAND_TIMEOUT if checkpoint or command.get("type") == "create_audio_clip" else COMMAND_TIMEOUT
         request = _CommandRequest(command, _command_clock() + timeout, client)
         with self._command_lock:
             if self._command_stopped:
@@ -934,7 +949,20 @@ class AbletonMCP(ControlSurface):
         opened = False
         deferred = False
         try:
+            # Guard before opening an undo step. Never forward the session key
+            # to handlers that enforce a command-specific parameter whitelist.
+            params = command.get("params")
+            if isinstance(params, dict) and ("set_id" in params or "require_stopped" in params):
+                args = dict(params)
+                if "set_id" in args and args.pop("set_id") != self._current_set_id():
+                    raise CommandFailure("stale_set", "The Live Set changed. Inspect the new Set before editing.")
+                if args.pop("require_stopped", False) and any(
+                        getattr(self._song, f, False) for f in ("is_playing", "record_mode", "session_record")):
+                    raise CommandFailure("transport_running", "Stop playback and recording before this edit.")
+                command = dict(command, params=args)
             self._check_safety(command_type)
+            if self._is_mutating_command(command_type):
+                self._edit_epoch += 1
             if callable(begin) and callable(end):
                 begin()
                 opened = True
@@ -974,6 +1002,9 @@ class AbletonMCP(ControlSurface):
             if command_type in ("set_track_name", "set_clip_name", "set_arrangement_clip_name"):
                 if not isinstance(params.get("name"), string_types) or len(params["name"]) > 256:
                     raise ValueError("Supply a name up to 256 characters")
+            if command_type in ("set_track_name", "set_clip_name", "fire_clip", "stop_clip",
+                                "delete_clip", "clear_notes_from_clip"):
+                self._guard_direct_target(params, command_type != "set_track_name")
             # Route the command to the appropriate handler
             if command_type in INTEGRATION_COMMANDS:
                 response["result"] = getattr(self, INTEGRATION_COMMANDS[command_type][0])(params)
@@ -987,7 +1018,10 @@ class AbletonMCP(ControlSurface):
                 response["result"] = self._get_session_info()
             elif command_type == "get_track_info":
                 track_index = params.get("track_index", 0)
-                if "limit" in params or "offset" in params:
+                if params.get("include_device_ids"):
+                    response["result"] = self._get_track_info(track_index, params.get("offset", 0),
+                                                              params.get("limit", 32), include_device_ids=True)
+                elif "limit" in params or "offset" in params:
                     response["result"] = self._get_track_info(track_index, params.get("offset", 0), params.get("limit", 32))
                 else:
                     response["result"] = self._get_track_info(track_index)
@@ -1056,7 +1090,7 @@ class AbletonMCP(ControlSurface):
             elif command_type == "load_browser_item":
                 track_index = params.get("track_index", 0)
                 item_uri = params.get("item_uri", "")
-                response["result"] = self._load_browser_item(track_index, item_uri)
+                response["result"] = self._load_browser_item(track_index, item_uri, params)
             # ── Arrangement view commands ──────────────────────────────
             elif command_type == "switch_to_arrangement_view":
                 response["result"] = self._switch_to_arrangement_view()
@@ -1127,10 +1161,11 @@ class AbletonMCP(ControlSurface):
             elif command_type == "get_session_snapshot":
                 include_notes = params.get("include_notes", True)
                 include_params = params.get("include_params", True)
-                response["result"] = self._get_session_snapshot(
-                    include_notes=include_notes,
-                    include_params=include_params,
-                )
+                if params.get("strict") is True:
+                    response["result"] = self._checkpoint_snapshot(include_notes, include_params)
+                else:
+                    response["result"] = self._get_session_snapshot(
+                        include_notes=include_notes, include_params=include_params)
             elif command_type == "drain_passive_events":
                 response["result"] = self._drain_passive_events()
             elif command_type == "set_device_parameter":
@@ -1149,6 +1184,14 @@ class AbletonMCP(ControlSurface):
         return response
 
     # Command implementations
+
+    def _current_set_id(self):
+        song = getattr(self, "_song", None)
+        if not same_live_object(self._set_owner, song):
+            self._set_owner = song
+            self._set_id = uuid.uuid4().hex
+            self._target_identities = []
+        return self._set_id
 
     def _get_script_info(self):
         """Handshake payload for MCP server version / capability checks."""
@@ -1171,6 +1214,9 @@ class AbletonMCP(ControlSurface):
                 "import_audio": callable(getattr(slot, "create_audio_clip", None)),
             },
             "script_version": SCRIPT_VERSION,
+            "set_id": self._current_set_id(),
+            "guarded_controls": True,
+            "response_frame": "lf",
             "protocol_version": PROTOCOL_VERSION,
             "port": DEFAULT_PORT,
             "capabilities": list(SCRIPT_CAPABILITIES),
@@ -1220,7 +1266,7 @@ class AbletonMCP(ControlSurface):
             self.log_message("Error getting session info: " + error_text(e))
             raise
     
-    def _get_track_info(self, track_index, offset=0, limit=None):
+    def _get_track_info(self, track_index, offset=0, limit=None, include_device_ids=False):
         """Get information about a track"""
         try:
             if track_index < 0 or track_index >= len(self._song.tracks):
@@ -1267,6 +1313,8 @@ class AbletonMCP(ControlSurface):
                     "class_name": device.class_name,
                     "type": self._get_device_type(device)
                 })
+                if include_device_ids:
+                    devices[-1]["target_id"] = self._identity_for(device)
             
             result = {
                 "index": track_index,
@@ -1930,15 +1978,24 @@ class AbletonMCP(ControlSurface):
             raise ValueError("Quantized value must be an integer")
         return value
 
+    def _guard_control(self, parameter, expected, label="Controls"):
+        # Preview carries Live's exact raw value. Readback tolerance applies only
+        # after writing, when Live may have rounded or quantized a new value.
+        if finite_number(parameter.value, "control") != finite_number(expected, "expected value"):
+            raise CommandFailure("stale_target", label + " changed. Preview again.")
+
     def _cmd_set_device_patch(self, params):
         track, device, path = self._resolve_device(params, True)
         self._check_sound_edit(track)
         rows = params.get("changes")
         if not isinstance(rows, list) or not 1 <= len(rows) <= 32:
             raise ValueError("Supply 1..32 parameter changes")
+        expected = params.get("expected_values")
+        if "expected_values" in params and (not isinstance(expected, list) or len(expected) != len(rows)):
+            raise ValueError("Supply one expected value per parameter change")
         changes, seen = [], set()
         parameters = device.parameters
-        for row in rows:
+        for position, row in enumerate(rows):
             if not isinstance(row, list) or len(row) != 3:
                 raise ValueError("Use [parameter_index, exact_name, raw_value] rows")
             index = strict_index(row[0], "parameter_index", len(parameters))
@@ -1948,11 +2005,13 @@ class AbletonMCP(ControlSurface):
             parameter = parameters[index]
             if text_type(parameter.name) != row[1]:
                 raise CommandFailure("stale_target", "Parameter name changed. Read get_device_parameters again.")
+            if expected is not None:
+                self._guard_control(parameter, expected[position])
             changes.append((parameter, "value", self._checked_parameter_value(parameter, row[2])))
         return self._transaction(changes, lambda: {"device_path": path, "verified": len(changes)})
 
     def _cmd_set_device_parameter_value(self, params):
-        if set(params) - {"track_index", "track_type", "target_id", "expected_track_name", "device_path", "device_index", "device_id", "expected_class", "parameter_index", "parameter_id", "value", "display_value"}:
+        if set(params) - {"track_index", "track_type", "target_id", "expected_track_name", "device_path", "device_index", "device_id", "expected_class", "parameter_index", "parameter_id", "value", "display_value", "expected_value"}:
             raise ValueError("Unknown device edit field")
         track, device, path = self._resolve_device(params, True)
         self._check_sound_edit(track)
@@ -1960,6 +2019,8 @@ class AbletonMCP(ControlSurface):
         index = strict_index(params.get("parameter_index"), "parameter_index", len(parameters))
         parameter = parameters[index]
         self._check_identity(parameter, params.get("parameter_id"), True)
+        if "expected_value" in params:
+            self._guard_control(parameter, params["expected_value"])
         if ("value" in params) == ("display_value" in params): raise ValueError("Give exactly one of value or display_value")
         value = params["value"] if "value" in params else self._value_for_display(parameter, params["display_value"])
         value = self._checked_parameter_value(parameter, value)
@@ -2011,6 +2072,18 @@ class AbletonMCP(ControlSurface):
             raise CommandFailure("preset_unknown", "Inspect the plug-in before retrying: " + error_text(error))
         return DeferredOperation(verify, max_ticks=10)
 
+    def _send_return_id(self, index):
+        returns = getattr(self._song, "return_tracks", ())
+        if 0 <= index < len(returns):
+            return self._identity_for(returns[index])
+
+    def _guard_send_return(self, index, expected):
+        # Reordering returns can redirect a send without replacing its parameter.
+        if not isinstance(expected, string_types) or not expected:
+            raise CommandFailure("identity_required", "Read the send destination before editing")
+        if self._send_return_id(index) != expected:
+            raise CommandFailure("stale_target", "Return tracks changed. Preview again.")
+
     def _session_envelope(self, params, writing=False):
         if params.get("track_type", "track") != "track":
             raise ValueError("Session envelopes require a regular track")
@@ -2028,16 +2101,23 @@ class AbletonMCP(ControlSurface):
             parameters = device.parameters
         slots = track.clip_slots
         slot = slots[strict_index(params.get("clip_index"), "clip_index", len(slots))]
+        self._check_identity(slot, params.get("slot_id"), "slot_id" in params)
         if not slot.has_clip:
             raise ValueError("Session slot is empty")
         clip = slot.clip
         self._check_identity(clip, params.get("clip_id"), writing)
         if getattr(clip, "is_audio_clip", False) and not getattr(clip, "warping", False):
             raise ValueError("Use a MIDI or warped audio clip for beat-based automation")
-        param = parameters[strict_index(params.get("parameter_index"), "parameter_index", len(parameters))]
+        index = strict_index(params.get("parameter_index"), "parameter_index", len(parameters))
+        if "expected_return_id" in params:
+            if params.get("device_path") != [] or index < 2:
+                raise ValueError("A return identity is valid only for mixer sends")
+            self._guard_send_return(index - 2, params["expected_return_id"])
+        param = parameters[index]
         self._check_identity(param, params.get("parameter_id"), writing)
         if writing:
             self._check_sound_edit(track, clip)
+            self._guard_clip_content(clip, params)
         if getattr(clip, "looping", True):
             start, end = clip.loop_start, clip.loop_end
         else:
@@ -2070,16 +2150,31 @@ class AbletonMCP(ControlSurface):
         if not isinstance(beats, list) or not 1 <= len(beats) <= 64:
             raise ValueError("Supply 1..64 sample beats")
         beats = [finite_number(beat, "beat", start, end) for beat in beats]
-        return {"parameter": text_type(param.name), "range": [float(param.min), float(param.max)],
+        result = {"parameter": text_type(param.name), "range": [float(param.min), float(param.max)],
                 "quantized": bool(getattr(param, "is_quantized", False)), "beats": [start, end],
                 "automation": int(getattr(param, "automation_state", 0)), "overwrite_required": existing,
                 "samples": [[beat, finite_number(envelope.value_at_time(beat), "sample")] for beat in beats],
                 "edit_key": [self._identity_for(obj) for obj in (track, device, clip, param)]}
+        if params.get("with_status"):
+            result["enabled"] = bool(getattr(param, "is_enabled", True))
+            if params.get("device_path") == [] and params["parameter_index"] >= 2:
+                result["return_id"] = self._send_return_id(params["parameter_index"] - 2)
+        return result
 
     def _cmd_write_clip_automation(self, params):
         if params.get("device_path") == []:
             self._check_safety("write_clip_automation", category="mixer")
         track, device, clip, param, envelope, start, end, existing = self._session_envelope(params, True)
+        if "expected_samples" in params:
+            samples = params["expected_samples"]
+            if not isinstance(samples, list) or not 1 <= len(samples) <= 64:
+                raise ValueError("Supply 1..64 expected envelope samples")
+            for row in samples:
+                if not isinstance(row, list) or len(row) != 2:
+                    raise ValueError("Use [beat, value] samples")
+                value = envelope.value_at_time(finite_number(row[0], "beat", start, end))
+                if not values_equal(value, finite_number(row[1], "expected sample")):
+                    raise CommandFailure("stale_target", "Envelope changed. Preview again.")
         rows = params.get("steps")
         if not isinstance(rows, list) or not 1 <= len(rows) <= 32:
             raise ValueError("Supply 1..32 automation steps")
@@ -2331,7 +2426,7 @@ class AbletonMCP(ControlSurface):
         actions = {"create_track", "create_scene", "duplicate_track", "duplicate_scene", "duplicate_clip", "delete_track", "delete_scene", "delete_clip", "rename_track", "rename_scene", "rename_clip"}
         if action not in actions:
             raise ValueError("Unsupported structural action")
-        if set(params) - {"action", "track_index", "track_type", "target_id", "expected_track_name", "scene_index", "scene_id", "clip_index", "clip_id", "destination_index", "destination_slot_id", "kind", "name", "clip_length"}:
+        if set(params) - {"action", "track_index", "track_type", "target_id", "expected_track_name", "scene_index", "scene_id", "clip_index", "clip_id", "destination_index", "destination_slot_id", "kind", "name", "clip_length", "expected_track_count"}:
             raise ValueError("Unknown structural field")
         self._check_safety("edit_structure", category="delete" if action.startswith("delete_") else "structure" if action.startswith(("create_", "duplicate_")) else "edit")
         name = params.get("name")
@@ -2340,6 +2435,9 @@ class AbletonMCP(ControlSurface):
         if action.startswith("rename_") and name is None:
             raise ValueError("name is required")
         if action == "create_track":
+            if ("expected_track_count" in params and
+                    strict_index(params["expected_track_count"], "expected_track_count") != len(self._song.tracks)):
+                raise CommandFailure("stale_target", "Track count changed. Preview again.")
             kind = params.get("kind", "midi")
             if kind not in ("midi", "audio"):
                 raise ValueError("kind must be midi or audio")
@@ -2559,10 +2657,42 @@ class AbletonMCP(ControlSurface):
 
     def _cmd_get_mixer_state(self, params):
         track, kind, index = self._resolve_track(params)
-        return self._mixer_record(track, kind, index)
+        result = self._mixer_record(track, kind, index)
+        if params.get("with_return_ids"):
+            for row in result["sends"]:
+                row["return_id"] = self._send_return_id(row["send_index"])
+        return result
+
+    def _guard_mixer(self, track, params, sends):
+        if "expected_return_ids" in params:
+            targets = params["expected_return_ids"]
+            if not isinstance(targets, dict) or set(targets) != set(sends):
+                raise ValueError("Supply a return identity for every changed send")
+            for key, token in targets.items():
+                self._guard_send_return(int(key), token)
+        if "expected_mixer" not in params:
+            return
+        before = params["expected_mixer"]
+        fields = set(params) & {"volume", "panning", "sends", "mute", "solo", "arm"}
+        if "volume_db" in params:
+            fields.add("volume")
+        if not isinstance(before, dict) or set(before) != fields:
+            raise ValueError("Supply prior raw values for every changed mixer field")
+        mixer = track.mixer_device
+        for key, old in before.items():
+            if key == "sends":
+                if not isinstance(old, dict) or set(old) != set(sends):
+                    raise ValueError("Supply a prior level for every changed send")
+                for index, value in old.items():
+                    self._guard_control(mixer.sends[int(index)], value, "Mixer")
+            elif key in ("volume", "panning"):
+                self._guard_control(getattr(mixer, key), old, "Mixer")
+            elif type(old) is not bool or old != bool(getattr(track, key)):
+                raise CommandFailure("stale_target", "Mixer changed. Preview again.")
 
     def _cmd_set_track_mixer(self, params):
-        allowed = {"track_index", "track_type", "target_id", "expected_track_name", "volume", "volume_db", "panning", "sends", "mute", "solo", "arm", "exclusive_solo"}
+        allowed = {"track_index", "track_type", "target_id", "expected_track_name", "volume", "volume_db",
+                   "panning", "sends", "mute", "solo", "arm", "exclusive_solo", "expected_mixer", "expected_return_ids"}
         if set(params) - allowed:
             raise ValueError("Unknown mixer fields")
         track, kind, index = self._resolve_track(params, True)
@@ -2607,6 +2737,7 @@ class AbletonMCP(ControlSurface):
                     changes.append((other, "solo", False))
         if not changes:
             raise ValueError("No mixer changes requested")
+        self._guard_mixer(track, params, sends)
         return self._transaction(changes, lambda: self._mixer_record(track, kind, index))
 
 
@@ -2712,15 +2843,56 @@ class AbletonMCP(ControlSurface):
         return fields
 
     def _get_target_identity(self, params):
-        track, kind, index = self._resolve_track(params)
+        track, kind, index = self._resolve_track(params, "target_id" in params)
         record = self._target_record(track, track_type=kind, track_index=index)
+        if params.get("with_clip_info"):
+            record["is_midi_track"] = bool(getattr(track, "has_midi_input", False))
+            record["is_frozen"] = bool(getattr(track, "is_frozen", False))
         if "clip_index" in params:
             slots = getattr(track, "clip_slots", ())
             clip_index = strict_index(params["clip_index"], "clip_index", len(slots))
             slot = slots[clip_index]
+            self._check_identity(slot, params.get("slot_id"), "slot_id" in params)
+            if "clip_id" in params:
+                if not slot.has_clip:
+                    raise CommandFailure("stale_target", "Session slot is now empty")
+                self._check_identity(slot.clip, params["clip_id"], True)
             record["slot_id"] = self._identity_for(slot)
             record["clip"] = self._target_record(slot.clip, clip_index=clip_index) if slot.has_clip else None
+            if record["clip"] and params.get("with_clip_info"):
+                clip = slot.clip
+                record["clip"].update(length=float(clip.length),
+                                      is_recording=bool(getattr(clip, "is_recording", False)),
+                                      is_midi_clip=bool(getattr(clip, "is_midi_clip", False)))
         return record
+
+    def _guard_clip_content(self, clip, params):
+        if "expected_beats" in params:
+            beats = ([clip.loop_start, clip.loop_end] if getattr(clip, "looping", True)
+                     else [clip.start_marker, clip.end_marker])
+            if params["expected_beats"] != beats:
+                raise CommandFailure("stale_target", "Clip markers changed. Preview again.")
+        if "zero_start_length" in params:
+            self._check_note_target(clip, params, True)
+        if "revision" in params:
+            if self._legacy_note_snapshot(clip)[1] != params["revision"]:
+                raise CommandFailure("stale_target", "Clip notes changed. Preview again.")
+
+    def _guard_direct_target(self, params, check_clip):
+        """Validate every supplied guard independently, on the same tick as the edit."""
+        if not any(k in params for k in ("target_id", "slot_id", "clip_id", "revision", "zero_start_length", "expected_beats")):
+            return
+        if params.get("track_type", "track") != "track":
+            raise ValueError("Select a regular track")
+        track = self._resolve_track(params, "target_id" in params)[0]
+        if check_clip:
+            slots = track.clip_slots
+            slot = slots[strict_index(params.get("clip_index", 0), "clip_index", len(slots))]
+            self._check_identity(slot, params.get("slot_id"), "slot_id" in params)
+            if not slot.has_clip:
+                raise CommandFailure("stale_target", "Session slot is now empty")
+            self._check_identity(slot.clip, params.get("clip_id"), "clip_id" in params)
+            self._guard_clip_content(slot.clip, params)
 
 
     def _safe_arm(self, track):
@@ -2814,8 +2986,9 @@ class AbletonMCP(ControlSurface):
             clip_slot = track.clip_slots[clip_index]
             
             if guards:
-                self._check_identity(track, guards.get("target_id"))
-                self._check_identity(clip_slot, guards.get("slot_id"))
+                self._check_identity(track, guards.get("target_id"), "target_id" in guards)
+                self._check_identity(clip_slot, guards.get("slot_id"), "slot_id" in guards)
+                self._check_sound_edit(track)
             # Check if the clip slot already has a clip
             if clip_slot.has_clip:
                 raise Exception("Clip slot already has a clip")
@@ -2825,7 +2998,11 @@ class AbletonMCP(ControlSurface):
             clip_slot.create_clip(finite_number(length, "length", 0.001, 65536))
 
             clip = clip_slot.clip
-            return self._target_record(clip, length=clip.length)
+            record = self._target_record(clip, length=clip.length)
+            if guards and guards.get("read_revision"):
+                rows, revision = self._legacy_note_snapshot(clip)
+                record.update(count=len(rows), revision=revision)
+            return record
         except Exception as e:
             self.log_message("Error creating clip: " + error_text(e))
             raise
@@ -2903,15 +3080,17 @@ class AbletonMCP(ControlSurface):
             # Sequencer clip are accepted and read back but never shown/played.
             midi_clip_type = self._checked_midi_clip_type_for_write(clip)
             self._check_note_target(clip, guards or {}, True)
+            before = None
             if guards:
-                self._check_identity(track, guards.get("target_id"))
-                self._check_identity(clip_slot, guards.get("slot_id"))
-                self._check_identity(clip, guards.get("clip_id"))
-                if guards.get("revision") is not None:
-                    rows, revision = self._legacy_note_snapshot(clip)
+                self._check_identity(track, guards.get("target_id"), "target_id" in guards)
+                self._check_identity(clip_slot, guards.get("slot_id"), "slot_id" in guards)
+                self._check_identity(clip, guards.get("clip_id"), "clip_id" in guards)
+                self._check_sound_edit(track, clip)
+                if "revision" in guards:
+                    before, revision = self._legacy_note_snapshot(clip)
                     if guards["revision"] != revision:
                         raise CommandFailure("stale_target", "Notes changed. Read get_notes and preview again.")
-                    if not rows:
+                    if not before and "zero_start_length" in guards:
                         # Composition promises an empty clip, including outside
                         # its loop. Only touch selection at commit, never preview.
                         try:
@@ -2939,7 +3118,17 @@ class AbletonMCP(ControlSurface):
                 # extended fields, so report which ones were dropped.
                 if not callable(getattr(clip, "set_notes", None)):
                     raise ValueError("This Live version cannot add notes to this clip")
-                clip.set_notes(tuple(_legacy_note_tuple(s) for s in specs))
+                additions = tuple(_legacy_note_tuple(s) for s in specs)
+                if before is None and (callable(getattr(clip, "get_notes", None))
+                                       or (guards and guards.get("verify"))):
+                    before = self._legacy_note_snapshot(clip)[0]
+                if before is not None:
+                    if len(before) + len(additions) > 10000:
+                        raise ValueError("Appending would exceed the 10000-note verification limit")
+                    start, length = _note_window(clip)
+                    if any(not start <= note[1] < start + length for note in additions):
+                        raise ValueError("Place note starts inside the readable clip range")
+                clip.set_notes(additions)
                 api_used = "set_notes"
                 ignored_fields = extended_fields_in(notes)
 
@@ -2950,6 +3139,21 @@ class AbletonMCP(ControlSurface):
             }
             if ignored_fields:
                 result["ignored_fields"] = ignored_fields
+            if api_used == "set_notes" and before is not None:
+                # Compare all five fields and preserve multiplicity. A partial
+                # append must never cause an automatic replay or global Undo.
+                try:
+                    actual, revision = self._legacy_note_snapshot(clip)
+                    expected = sorted(before + additions)
+                    if (len(actual) != len(expected) or any(
+                            a[0] != b[0] or a[3:] != b[3:] or
+                            abs(a[1] - b[1]) > 0.000035 or abs(a[2] - b[2]) > 0.000035
+                            for a, b in zip(sorted(actual), expected))):
+                        raise ValueError("Note readback mismatch")
+                except Exception as error:
+                    raise CommandFailure("append_unverified", error_text(error) +
+                                         ". Check the notes before retrying. The edit may be partial.")
+                result.update(verified=True, revision=revision)
             return result
         except Exception as e:
             self.log_message("Error adding notes to clip: " + error_text(e))
@@ -3224,8 +3428,10 @@ class AbletonMCP(ControlSurface):
             if not callable(getattr(track, "duplicate_clip_to_arrangement", None)):
                 raise ValueError("This Live version cannot copy to Arrangement. Drag the Session clip into Arrangement manually.")
             if guards:
-                self._check_identity(track, guards.get("target_id"))
-                self._check_identity(clip, guards.get("clip_id"))
+                self._check_identity(track, guards.get("target_id"), "target_id" in guards)
+                self._check_identity(clip_slot, guards.get("slot_id"), "slot_id" in guards)
+                self._check_identity(clip, guards.get("clip_id"), "clip_id" in guards)
+                self._guard_clip_content(clip, guards)
             self._check_sound_edit(track, clip)
             destination_time = finite_number(destination_time, "destination_time", 0, 1e9)
             track.duplicate_clip_to_arrangement(clip, destination_time)
@@ -3503,9 +3709,11 @@ class AbletonMCP(ControlSurface):
         preview(item)
         return {"preview": "requested", "item": self._browser_text(item.name)}
 
-    def _load_browser_item(self, track_index, item_uri):
+    def _load_browser_item(self, track_index, item_uri, guards=None):
         strict_index(track_index, "track_index", len(self._song.tracks))
         track = self._song.tracks[track_index]
+        guards = guards or {}
+        self._check_identity(track, guards.get("target_id"), "target_id" in guards)
         self._check_sound_edit(track)
         browser = getattr(self.application(), "browser", None)
         if not callable(getattr(browser, "load_item", None)):
@@ -3515,6 +3723,8 @@ class AbletonMCP(ControlSurface):
         item = self._find_browser_item_by_uri(browser, item_uri)
         if item is None:
             raise ValueError("Browser item unavailable. Search or list the folder and use the returned URI")
+        if "expected_uri" in guards and guards["expected_uri"] != self._browser_text(getattr(item, "uri", None) or item_uri):
+            raise CommandFailure("stale_target", "Browser URI changed. Search again.")
         if not getattr(item, "is_loadable", False):
             raise ValueError("Browser item is not loadable. List its presets and choose a loadable item")
         origin = self._browser_origin(item, item_uri)
@@ -3524,6 +3734,15 @@ class AbletonMCP(ControlSurface):
         if kind not in ("device", "preset"):
             raise ValueError("Choose an identified device or preset. Open clips, Sets or other files manually in Live")
         before = list(track.devices)
+        if ("expected_device_count" in guards and
+                strict_index(guards["expected_device_count"], "expected_device_count") != len(before)):
+            raise CommandFailure("stale_target", "Device chain changed. Inspect the track again.")
+        if "expected_device_ids" in guards:
+            expected = guards["expected_device_ids"]
+            if not isinstance(expected, list) or len(expected) != len(before):
+                raise CommandFailure("stale_target", "Device chain changed. Inspect the track again.")
+            for device, token in zip(before, expected):
+                self._check_identity(device, token, True)
         if len(before) > 128:
             raise ValueError("Device chain exceeds completion-check bound")
         # A second instrument can replace the existing sound even when the
@@ -3559,6 +3778,8 @@ class AbletonMCP(ControlSurface):
             return {"loaded": True, "settled": True, "item_name": self._browser_text(item.name),
                     "track_name": self._browser_text(track.name), "track_index": current_index,
                     "uri": item_uri, "device_indices": new_indices,
+                    "target_id": self._identity_for(track),
+                    "device_ids": [self._identity_for(after[i]) for i in new_indices],
                     "new_devices": [self._browser_text(after[i].name) for i in new_indices]}
         try:
             view.selected_track = track
@@ -4239,7 +4460,7 @@ class AbletonMCP(ControlSurface):
     # a snapshot can never blow the stack or the payload size.
     _MAX_CHAIN_DEPTH = 4
 
-    def _serialize_device(self, device, device_index, include_params=True, depth=0):
+    def _serialize_device(self, device, device_index, include_params=True, depth=0, report=None):
         info = {
             "index": device_index,
             "name": device.name,
@@ -4276,8 +4497,9 @@ class AbletonMCP(ControlSurface):
                                 pass
                         params.append(entry)
                     except Exception:
-                        continue
+                        _omitted(report, "%s parameter %d" % (info["name"], p_index))
             except Exception as e:
+                _omitted(report, "%s parameter list" % info["name"])
                 self.log_message("Error reading device parameters: " + error_text(e))
             info["parameters"] = params
 
@@ -4287,13 +4509,14 @@ class AbletonMCP(ControlSurface):
         if getattr(device, "can_have_chains", False):
             if depth >= self._MAX_CHAIN_DEPTH:
                 info["chains_truncated"] = True
+                _omitted(report, "%s nested devices beyond depth limit" % info["name"])
             else:
                 info["chains"] = self._serialize_chains(
-                    device, include_params=include_params, depth=depth
+                    device, include_params=include_params, depth=depth, report=report
                 )
         return info
 
-    def _serialize_chains(self, rack, include_params=True, depth=0):
+    def _serialize_chains(self, rack, include_params=True, depth=0, report=None):
         chains = []
         try:
             chain_lists = [("chains", getattr(rack, "chains", []))]
@@ -4315,7 +4538,7 @@ class AbletonMCP(ControlSurface):
                         entry["volume"] = float(mixer.volume.value)
                         entry["panning"] = float(mixer.panning.value)
                     except Exception:
-                        pass
+                        _omitted(report, "%s chain %d mixer" % (rack.name, chain_index))
 
                     # Drum racks expose the pad's note, which is what ties a
                     # nested device back to the kick/snare/hat it voices.
@@ -4332,13 +4555,16 @@ class AbletonMCP(ControlSurface):
                                     d_i,
                                     include_params=include_params,
                                     depth=depth + 1,
+                                    report=report,
                                 )
                             )
                     except Exception as e:
+                        _omitted(report, "%s chain %d devices" % (rack.name, chain_index))
                         self.log_message("Error reading chain devices: " + error_text(e))
                     entry["devices"] = nested
                     chains.append(entry)
         except Exception as e:
+            _omitted(report, "%s chain list" % rack.name)
             self.log_message("Error serializing rack chains: " + error_text(e))
         return chains
 
@@ -4365,7 +4591,7 @@ class AbletonMCP(ControlSurface):
             info["warp_marker_count"] = len(markers)
         return dict((k, v) for k, v in info.items() if v is not None)
 
-    def _serialize_session_clip(self, clip, include_notes=True):
+    def _serialize_session_clip(self, clip, include_notes=True, strict=False):
         info = {
             "name": clip.name,
             "length": float(clip.length),
@@ -4379,7 +4605,9 @@ class AbletonMCP(ControlSurface):
         if info["is_midi_clip"]:
             info.update(self._clip_type_info(clip))
         if include_notes and info["is_midi_clip"]:
-            info["notes"] = self._notes_from_clip(clip)
+            if strict and info.get("notes_may_not_match_ui"):
+                raise ValueError("Cannot verify notes in this MIDI clip type")
+            info["notes"] = self._notes_from_clip(clip, strict=strict)
             info["note_count"] = len(info["notes"])
         return info
 
@@ -4404,7 +4632,7 @@ class AbletonMCP(ControlSurface):
         return info
 
 
-    def _serialize_sends(self, track):
+    def _serialize_sends(self, track, report=None):
         sends = []
         try:
             for i, send in enumerate(track.mixer_device.sends):
@@ -4414,10 +4642,10 @@ class AbletonMCP(ControlSurface):
                     "name": text_type(getattr(send, "name", "Send %d" % i)),
                 })
         except Exception:
-            pass
+            _omitted(report, "%s sends" % track.name)
         return sends
 
-    def _serialize_scenes(self):
+    def _serialize_scenes(self, report=None):
         scenes = []
         try:
             for i, scene in enumerate(self._song.scenes):
@@ -4428,10 +4656,11 @@ class AbletonMCP(ControlSurface):
                     "is_triggered": bool(self._safe_attr(scene, "is_triggered", bool, False)),
                 })
         except Exception as e:
+            _omitted(report, "Session scenes")
             self.log_message("scenes serialize failed: " + error_text(e))
         return scenes
 
-    def _serialize_cue_points(self):
+    def _serialize_cue_points(self, report=None):
         cues = []
         try:
             for cue in self._song.cue_points:
@@ -4440,17 +4669,18 @@ class AbletonMCP(ControlSurface):
                     "time": float(getattr(cue, "time", 0.0)),
                 })
         except Exception as e:
+            _omitted(report, "Locators")
             self.log_message("cue_points serialize failed: " + error_text(e))
         return cues
 
-    def _serialize_return_tracks(self, include_params=True):
+    def _serialize_return_tracks(self, include_params=True, report=None):
         returns = []
         try:
             for i, track in enumerate(self._song.return_tracks):
                 devices = []
                 for d_i, device in enumerate(track.devices):
                     devices.append(
-                        self._serialize_device(device, d_i, include_params=include_params)
+                        self._serialize_device(device, d_i, include_params=include_params, report=report)
                     )
                 returns.append({
                     "index": i,
@@ -4463,17 +4693,18 @@ class AbletonMCP(ControlSurface):
                 })
                 returns[-1].update(self._output_meters(track))
         except Exception as e:
+            _omitted(report, "Return tracks")
             self.log_message("return_tracks serialize failed: " + error_text(e))
         return returns
 
-    def _serialize_master_track(self, include_params=True):
+    def _serialize_master_track(self, include_params=True, report=None):
         """Master chain — the bus compressor/limiter that shapes the final sound."""
         try:
             track = self._song.master_track
             devices = []
             for d_i, device in enumerate(track.devices):
                 devices.append(
-                    self._serialize_device(device, d_i, include_params=include_params)
+                    self._serialize_device(device, d_i, include_params=include_params, report=report)
                 )
             result = {
                 "volume": float(track.mixer_device.volume.value),
@@ -4483,6 +4714,7 @@ class AbletonMCP(ControlSurface):
             result.update(self._output_meters(track))
             return result
         except Exception as e:
+            _omitted(report, "Master track")
             self.log_message("master_track serialize failed: " + error_text(e))
             return None
 
@@ -4533,34 +4765,73 @@ class AbletonMCP(ControlSurface):
 
     def _get_session_snapshot(self, include_notes=True, include_params=True):
         """Full v2 project state dump for trajectory dataset recording."""
+        return next(self._snapshot_parts(include_notes, include_params))
+
+    def _checkpoint_snapshot(self, include_notes, include_params):
+        """Spread Session recovery reads across display ticks. Refuse mixed Sets."""
+        report = {"strict": True, "set_id": self._current_set_id(), "omissions": [], "omission_count": 0}
+        epoch = self._edit_epoch
+        parts = self._snapshot_parts(include_notes, include_params, report)
+        def poll():
+            if self._current_set_id() != report["set_id"] or self._edit_epoch != epoch:
+                raise CommandFailure("stale_target", "Live changed during checkpoint. Inspect and try again.")
+            if any(getattr(self._song, field, False) for field in ("is_playing", "record_mode", "session_record")):
+                raise ValueError("Stop playback and recording before taking a checkpoint")
+            deadline = _command_clock() + .005
+            for _ in range(32):
+                chunk = next(parts)
+                if chunk is not None:
+                    chunk.update(report)
+                    return chunk
+                if _command_clock() >= deadline:
+                    break
+            return _WAIT_FOR_TICK
+        return DeferredOperation(poll, max_ticks=300)
+
+    def _snapshot_parts(self, include_notes, include_params, report=None):
+        strict = report is not None
         try:
             session = self._get_session_info()
             tracks = []
-            for track_index, track in enumerate(self._song.tracks):
+            source = list(self._song.tracks)
+            identities = []
+            for track_index, track in enumerate(source):
                 clip_slots = []
+                clips = []
                 for slot_index, slot in enumerate(track.clip_slots):
                     clip_info = None
                     if slot.has_clip:
-                        clip_info = self._serialize_session_clip(
-                            slot.clip, include_notes=include_notes
-                        )
+                        clip = slot.clip
+                        if strict and (getattr(clip, "is_recording", False) or getattr(clip, "is_overdubbing", False)):
+                            raise ValueError("A clip is recording. Stop recording before taking a checkpoint")
+                        try:
+                            clip_info = self._serialize_session_clip(clip, include_notes=include_notes, strict=strict)
+                        except Exception as error:
+                            raise CommandFailure("checkpoint_failed", "Cannot read track %d clip %d: %s" %
+                                                 (track_index, slot_index, error_text(error)))
                     clip_slots.append({
                         "index": slot_index,
-                        "has_clip": bool(slot.has_clip),
+                        "has_clip": clip_info is not None,
                         "clip": clip_info,
                     })
+                    if strict:
+                        clips.append(clip if clip_info is not None else None)
+                        yield None
 
                 devices = []
-                for device_index, device in enumerate(track.devices):
+                chain = list(track.devices)
+                for device_index, device in enumerate(chain):
                     devices.append(
                         self._serialize_device(
-                            device, device_index, include_params=include_params
+                            device, device_index, include_params=include_params, report=report
                         )
                     )
+                    if strict:
+                        yield None
 
                 arrangement_clips = []
                 try:
-                    for clip in getattr(track, "arrangement_clips", ()):
+                    for clip in (() if strict else getattr(track, "arrangement_clips", ())):
                         arrangement_clips.append(
                             self._serialize_arrangement_clip(
                                 clip, include_notes=include_notes
@@ -4582,28 +4853,42 @@ class AbletonMCP(ControlSurface):
                     "arm": self._safe_arm(track),
                     "volume": float(track.mixer_device.volume.value),
                     "panning": float(track.mixer_device.panning.value),
-                    "sends": self._serialize_sends(track),
+                    "sends": self._serialize_sends(track, report=report),
                     "clip_slots": clip_slots,
                     "devices": devices,
                     "arrangement_clips": arrangement_clips,
                 })
                 tracks[-1].update(self._output_meters(track))
+                if strict:
+                    identities.append((clips, chain))
+                    yield None
 
-            return {
+            result = {
                 "schema": "ableton_mcp_snapshot_v2",
                 "session": session,
                 "tracks": tracks,
-                "scenes": self._serialize_scenes(),
+                "scenes": self._serialize_scenes(report=report),
                 "return_tracks": self._serialize_return_tracks(
-                    include_params=include_params
+                    include_params=include_params, report=report
                 ),
                 "master_track": self._serialize_master_track(
-                    include_params=include_params
+                    include_params=include_params, report=report
                 ),
-                "cue_points": self._serialize_cue_points(),
+                "cue_points": self._serialize_cue_points(report=report),
                 "include_notes": bool(include_notes),
                 "include_params": bool(include_params),
             }
+            if strict:
+                # A user can replace a track or clip without changing its name or length.
+                def unchanged(old, new):
+                    if len(old) != len(new) or any(not same_live_object(a, b) for a, b in zip(old, new)):
+                        raise CommandFailure("stale_target", "Set structure changed during checkpoint. Try again.")
+                for track, (clips, chain) in zip(source, identities):
+                    unchanged(clips, [slot.clip if slot.has_clip else None for slot in track.clip_slots])
+                    unchanged(chain, track.devices)
+                    yield None
+                unchanged(source, self._song.tracks)
+            yield result
         except Exception as e:
             self.log_message("Error getting session snapshot: " + error_text(e))
             raise

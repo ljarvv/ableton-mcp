@@ -251,8 +251,20 @@ def mixer(host):
         control.name = name
         envelopes[control] = Envelope()
     host.track.mixer_device = Obj(volume=controls[0], panning=controls[1], sends=controls[2:])
+    host.inst._song.return_tracks = [Obj(name="Reverb"), Obj(name="Delay")]
     host.clip.automation_envelope = envelopes.get
     return controls, envelopes
+
+
+def test_envelope_refuses_return_swap_even_when_send_control_is_unchanged(host, mixer):
+    target = dict(device_path=[], clip_index=0, parameter_index=2)
+    read = host.call("get_clip_automation", **target)
+    assert len(read["edit_key"]) == 5
+    host.inst._song.return_tracks.reverse()
+    error = host.call("write_clip_automation", **target, edit_key=read["edit_key"],
+                      steps=[[1, .25, .25]], error=True)
+    assert "stale_target" in error
+    assert not any(e.steps for e in mixer[1].values())
 
 
 @pytest.mark.parametrize("index,value", [(0, .25), (1, -.5), (2, .75), (3, .125)])

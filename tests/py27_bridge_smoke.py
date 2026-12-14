@@ -26,12 +26,14 @@ def on_main_thread(*args):
 class Clip(object):
     name = "Étude"
     length = 4.0
+    is_playing = False
     is_midi_clip = True
+    notes = ()
 
     def set_notes(self, rows):
         on_main_thread()
         assert isinstance(rows, tuple) and all(len(row) == 5 for row in rows)
-        self.notes = rows
+        self.notes += rows
 
     def get_notes(self, start, pitch, length, count):
         on_main_thread()
@@ -44,13 +46,29 @@ class Slot(object):
     clip = Clip()
 
 
+class Mixer(object):
+    sends = []
+
+    def __init__(self):
+        self.volume = self.panning = self
+        self.value = .7
+
+
 class Track(object):
     name = "MIDI"
     clip_slots = [Slot()]
+    devices = []
+    has_audio_input = mute = solo = False
+    has_midi_input = True
+    mixer_device = Mixer()
 
 
 class Song(object):
     tracks = [Track()]
+    master_track = Track()
+    return_tracks = scenes = cue_points = []
+    tempo = 120.
+    signature_numerator = signature_denominator = 4
     begin_undo_step = end_undo_step = on_main_thread
 
 
@@ -98,6 +116,21 @@ def receive(surface, client, count):
     return replies
 
 
+def exchange(surface, client, command_type, **params):
+    request = {"type": command_type, "params": params, "response_frame": "lf"}
+    client.sendall(json.dumps(request).encode("utf-8") + b"\n")
+    data = b""
+    deadline = time.time() + 3
+    while not data.endswith(b"\n"):
+        assert time.time() < deadline
+        surface.update_display()
+        if select.select([client], [], [], .01)[0]:
+            chunk = client.recv(8192)
+            assert chunk, "Unexpected disconnect"
+            data += chunk
+    return json.loads(data.decode("utf-8"))
+
+
 def main():
     sys.modules["_Framework"] = types.ModuleType(str("_Framework"))
     module = types.ModuleType(str("_Framework.ControlSurface"))
@@ -138,8 +171,30 @@ def main():
         edit, read, write, clip, info = receive(surface, client, 5)
         assert edit["name"] == read["name"] == name
         assert write["api_used"] == "set_notes" and clip["clip_name"] == "Étude"
+        assert write["verified"] and write["revision"]
         assert [row["pitch"] for row in clip["notes"]] == [60, 67]
         assert info["python"] == sys.version.split()[0]
+        assert info["set_id"] and info["response_frame"] == "lf"
+        # Guarded edits and strict snapshots use the negotiated framing for
+        # both successful and failed replies on the same connection.
+        guarded = dict(set_id=info["set_id"], target_id=read["target_id"], require_stopped=True)
+        edit = exchange(surface, client, "set_track_name", name="音 Étude", **guarded)
+        assert edit["result"]["name"] == "音 Étude"
+        stale = exchange(surface, client, "set_track_name", name="stale", **dict(guarded, set_id="old"))
+        assert stale["error"]["code"] == "stale_set"
+        empty = exchange(surface, client, "set_track_name", name="empty", **dict(guarded, target_id=None))
+        assert empty["error"]["code"] == "identity_required"
+        snap = exchange(surface, client, "get_session_snapshot", strict=True, set_id=info["set_id"])
+        assert snap["result"]["tracks"][0]["name"] == "音 Étude"
+        assert snap["result"]["tracks"][0]["clip_slots"][0]["clip"]["note_count"] == 2
+
+        def read_error(*args):
+            on_main_thread()
+            raise RuntimeError("Erreur Café 音")
+        surface._song.tracks[0].clip_slots[0].clip.get_notes = read_error
+        failed = exchange(surface, client, "get_session_snapshot", strict=True, set_id=info["set_id"])
+        assert failed["error"]["code"] == "checkpoint_failed" and "Erreur Café 音" in failed["message"], failed
+        assert exchange(surface, client, "get_target_identity")["result"]["name"] == "音 Étude"
     finally:
         surface.disconnect()
         if client is not None:
@@ -147,7 +202,7 @@ def main():
                 assert client.recv(1) == b"", "Disconnect did not close the active client"
             finally:
                 client.close()
-    print("PASS Python %s: port recovery, loopback, UTF-8, 5 requests, legacy MIDI tuples, shutdown (stub Live)" %
+    print("PASS Python %s: port recovery, loopback, UTF-8, 11 requests, guards, LF errors, verified MIDI, strict checkpoint, shutdown (stub Live)" %
           sys.version.split()[0])
 
 

@@ -126,6 +126,7 @@ def test_timing_transform_rechecks_start_marker_in_commit_callback(host, monkeyp
 def test_odd_meter_drums_preview_commit_readback(host):
     args = dict(beats=3.5, lanes={"36": "X...x..", "42": "xg"}, swing=60)
     preview = host.call(**args)
+    assert [name for name, _ in host.calls] == ["get_target_identity"]
     assert preview["preview"] == 18 and len(preview["first"]) == 8
     assert preview["first"][0] == [36, 0., .24, 120, False]
     assert preview["first"][2][0:2] == [42, .3] and preview["first"][2][3] == 43

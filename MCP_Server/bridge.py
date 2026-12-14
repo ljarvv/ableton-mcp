@@ -26,6 +26,7 @@ class AbletonConnection:
     host: str
     port: int
     sock: socket.socket = None
+    _response_lf: bool = field(default=False, init=False, repr=False)
 
     # One socket, several threads: tool calls run on the MCP worker while the
     # passive poller drains events on its own thread. Serialise so their
@@ -51,6 +52,7 @@ class AbletonConnection:
     def disconnect(self):
         """Disconnect from the Ableton Remote Script"""
         with self._lock:
+            self._response_lf = False
             if self.sock:
                 try:
                     self.sock.close()
@@ -60,8 +62,10 @@ class AbletonConnection:
                     self.sock = None
 
     def receive_full_response(self, sock, buffer_size=8192):
-        """Receive one JSON response using the command's socket timeout."""
+        """Collect exactly one response. Decode and parse only after the boundary."""
         data = bytearray()
+        depth = 0
+        quoted = escaped = False
         timeout = sock.gettimeout() if hasattr(sock, "gettimeout") else None
         deadline = time.monotonic() + timeout if timeout else None
         while True:
@@ -74,22 +78,32 @@ class AbletonConnection:
             if not chunk:
                 raise ConnectionError("Connection closed before receiving a complete response")
             data.extend(chunk)
-            if len(data) > 16 * 1024 * 1024:
+            if len(data) > 16 * 1024 * 1024 + int(self._response_lf):
                 raise ValueError("Response exceeds 16 MiB. Request a smaller page.")
-
-            try:
-                decoded = data.decode("utf-8")
-            except UnicodeDecodeError as e:
-                # A TCP chunk may end between the bytes of a UTF-8 character.
-                # Invalid bytes elsewhere are an error, not an incomplete frame.
-                if e.reason == "unexpected end of data" and e.end == len(data):
+            if self._response_lf:
+                if b"\n" not in chunk:
                     continue
-                raise
-
-            try:
-                json.loads(decoded)
-            except json.JSONDecodeError:
-                continue
+                if chunk.index(b"\n") != len(chunk) - 1:
+                    raise ValueError("Unexpected data after Live response")
+                data.pop()
+            else:
+                # Legacy Live scripts send a single JSON object without a delimiter.
+                # JSON punctuation is ASCII and never part of a UTF-8 continuation.
+                for byte in chunk:
+                    if escaped:
+                        escaped = False
+                    elif quoted and byte == 92:   # backslash
+                        escaped = True
+                    elif byte == 34:              # double quote
+                        quoted = not quoted
+                    elif not quoted and byte == 123:
+                        depth += 1
+                    elif not quoted and byte == 125:
+                        depth -= 1
+                if depth or quoted:
+                    continue
+                if not data.strip():
+                    continue
             if deadline:
                 sock.settimeout(timeout)
             return bytes(data)
@@ -113,6 +127,8 @@ class AbletonConnection:
             "type": command_type,
             "params": params or {}
         }
+        if self._response_lf:
+            command["response_frame"] = "lf"
 
         # Check if this is a state-modifying command
         is_modifying_command = command_type in [
@@ -137,6 +153,8 @@ class AbletonConnection:
         # large audio file). Give them a wider socket timeout so we don't time
         # out before the Remote Script's own queue does.
         long_running_commands = {"create_audio_clip": 65.0}
+        if command_type == "get_session_snapshot" and params and params.get("strict") is True:
+            long_running_commands[command_type] = 65.0
 
         try:
             # Set timeout based on command type
@@ -162,7 +180,10 @@ class AbletonConnection:
                 logger.error(f"Ableton error: {response.get('message')}")
                 raise AbletonCommandError(response.get("message", "Unknown error from Ableton"), response.get("error"))
 
-            return response.get("result", {})
+            result = response.get("result", {})
+            if command_type == "get_script_info":
+                self._response_lf = isinstance(result, dict) and result.get("response_frame") == "lf"
+            return result
         except AbletonCommandError:
             raise
         except socket.timeout:

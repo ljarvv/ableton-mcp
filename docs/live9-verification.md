@@ -2,7 +2,25 @@
 
 ## Third-party plug-in checks with 1.11.0-live9
 
-Codex used the configured Live 9 profile in a stopped, disposable Live 9.7.7 Set on Windows. Only new test tracks were used. These checks measured what Live reported over MCP. They did not audition the effects.
+Codex used the configured Live 9 profile in a stopped, disposable Live 9.7.7 Set on Windows. Only new test tracks were used. Live’s Preferences handled the VST rescan. MCP handled device discovery, loading, switching, automation and verification. The audio engine was off. These checks measured control state without auditioning audio or testing DSP output.
+
+### UAD factory programs and automation
+
+All five 64-bit VST effects loaded by browser URI after Simpler on one muted, disarmed track. The test switched each plug-in to a factory program and back twice. The second pass used one-result searches and the fresh edit key returned by each switch. Changing programs altered exposed controls on every device. After restoring the starting programs, all 86 exposed values, including the five device switches, matched their starting values exactly. An attempt to reuse a stale RealVerb-Pro key was rejected.
+
+| Effect | Programs | Starting program | Program tested | Automated control | Raw values at beats 1, 3, 5 and 7 |
+|---|---:|---|---|---|---|
+| UA 1176LN Legacy | 26 | Default | Bass Limiter | Attack | 0.20, 0.35, 0.60, 0.45 |
+| Teletronix LA-2A Legacy | 6 | Init 1 | Drum Overhead Smacker | Peak Reduct | 0.31, 0.54, 0.45, 0.35 |
+| Pultec EQP-1A Legacy | 32 | Default | Congas-Punch & Presence | HF Boost | 0.07, 0.17, 0.23, 0.14 |
+| Precision Delay Mod | 32 | Default | Ali Shaheed Muhammad-80s | Mix | 0.12, 0.18, 0.44, 0.10 |
+| RealVerb-Pro | 31 | Big Bright Hall | Acoustic Guitar | Wet/Dry Mix | 0.15, 0.30, 0.55, 0.21 |
+
+Each control was first changed and restored directly. One `automate_section` commit then wrote five envelopes to a new eight-beat Session MIDI clip. Both `verify_production` and separate `get_clip_automation` reads confirmed all 20 step midpoints, including after the second preset round trip and after removing the temporary test folder from Live’s browser. Live can require overwrite confirmation even on a fresh clip. A flat sample alone cannot establish that an existing curve is safe to replace.
+
+The Set remained open and unsaved. Reloading a factory program can discard custom edits. These results do not establish that a preset change preserves an edited patch, that a saved Set will reopen with missing plug-ins, or that all VSTs have program banks.
+
+### Signalizer and automated checks
 
 | Real plug-in check | Result |
 |---|---|
@@ -10,9 +28,9 @@ Codex used the configured Live 9 profile in a stopped, disposable Live 9.7.7 Set
 | Signalizer parameters | Live exposed only Device On. Static off and on edits succeeded. A Session clip alternated on, off, on and off. Separate readback matched all four values at beats 1, 3, 5 and 7. This covers bypass automation only. |
 | Signalizer programs | Live returned one unnamed slot. Selecting that same index left it unchanged. The server now flags a single slot as unavailable for switching and omits the edit key. |
 
-**Automated coverage** included 631 passing tests and two separate Python 2.7.18 checks with a simulated Live host. A real MCP client connected over stdio to the server, which contacted the simulated Remote Script over loopback. It selected a Unicode program name and rejected an outdated selection. Tests also cover an unexpected name, a changed device and a readback timeout. An uncertain selection is never replayed automatically.
+**Automated coverage** included 635 passing tests and two separate Python 2.7.18 checks with a simulated Live host. A real MCP client connected over stdio to the server, which contacted the simulated Remote Script over loopback. It selected a Unicode program name, rejected an outdated selection and restored the starting program. Tests also cover a program change during search, an unexpected name, a changed device and a readback timeout. An uncertain selection is never replayed automatically.
 
-**Tool counts** were measured via MCP registration with SDK 1.30.0 and `o200k_base`. The upstream [b13266a](https://github.com/ahujasid/ableton-mcp/tree/b13266a772236970ee9b8b7610cbaae58e11863f) catalog had 64 names and 12,187 tokens. The optional full profile had the same 64 names and 12,195 tokens. The configured Live 9 profile had 45 names and 5,787 tokens. These are compact JSON tool definitions with null fields excluded. See the [offline comparison](../README.md#comparing-tool-counts) to repeat the local counts.
+**Tool counts** were measured via MCP registration with SDK 1.30.0 and `o200k_base`. The upstream [b13266a](https://github.com/ahujasid/ableton-mcp/tree/b13266a772236970ee9b8b7610cbaae58e11863f) catalog had 64 names and 12,187 tokens. The optional full profile had the same 64 names and 12,195 tokens. The configured Live 9 profile had 45 names and 5,790 tokens. These are compact JSON tool definitions with null fields excluded. See the [offline comparison](../README.md#comparing-tool-counts) to repeat the local counts.
 
 ## Production update 1.11.0-live9
 

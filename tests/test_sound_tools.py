@@ -172,6 +172,55 @@ def test_preset_discovery_confirmation_and_stale_guard(host):
     assert "unsupported" in host.call("plugin_presets", **host.target, error=True)
 
 
+def test_filtered_program_round_trip_from_nonzero_index(host):
+    host.dev.selected_preset_index = 2
+    page = host.call("plugin_presets", **host.target, query="Düss", limit=1)
+    assert page["presets"] == [[1, "Düsseldorf"]] and page["selected_name"] == "Dust"
+    assert page["selected"] == 2 and page["next_offset"] == 2
+    changed = host.call("select_plugin_preset", **host.target, edit_key=page["edit_key"],
+                        preset_index=1, preset_name="Düsseldorf", replace_patch=True)
+    assert changed["edit_key"] == [*page["edit_key"][:2], 1]
+    restored = host.call("select_plugin_preset", **host.target, edit_key=changed["edit_key"],
+                         preset_index=page["selected"], preset_name=page["selected_name"], replace_patch=True)
+    assert restored["verified"] and host.dev.selected_preset_index == 2
+    assert restored["edit_key"] == page["edit_key"]
+
+
+def test_off_page_program_lookup_is_bounded(host, monkeypatch):
+    exchange = live9._exchange
+    reads = []
+
+    def capture(command, params):
+        if command == "get_plugin_presets":
+            reads.append(params)
+        return exchange(command, params)
+
+    monkeypatch.setattr(live9, "_exchange", capture)
+    host.dev.selected_preset_index = 2
+    host.dev.presets[2] = ""
+    first = host.call("plugin_presets", **host.target, limit=1)
+    assert first["selected_name"] == "" and first["presets"] == [[0, "Init"]]
+    assert len(reads) == 2 and reads[1]["offset"] == 2 and reads[1]["limit"] == 1
+    assert [reads[1]["target_id"], reads[1]["device_id"]] == first["edit_key"][:2]
+    for options in (dict(offset=1, limit=1), dict(limit=3)):
+        reads.clear()
+        page = host.call("plugin_presets", **host.target, **options)
+        assert len(reads) == 1 and "selected_name" not in page
+
+
+def test_changed_selection_during_filtered_search_returns_no_key(host, monkeypatch):
+    exchange = live9._exchange
+
+    def change(command, params):
+        if command == "get_plugin_presets" and "device_id" in params:
+            host.dev.selected_preset_index = 2
+        return exchange(command, params)
+
+    monkeypatch.setattr(live9, "_exchange", change)
+    message = host.call("plugin_presets", **host.target, query="Düss", error=True)
+    assert "changed during search" in message and "edit_key" not in message
+
+
 def test_only_exposed_program_is_not_an_alternative(host):
     host.dev.presets = [""]
     for query in ("", "nothing"):
@@ -188,7 +237,7 @@ def test_only_exposed_program_is_not_an_alternative(host):
     assert same["changed"] is False and "Already selected" in same["reason"]
 
 
-@pytest.mark.parametrize("fault", ["device", "name", "timeout"])
+@pytest.mark.parametrize("fault", ["device", "name", "selection", "timeout"])
 def test_program_confirmation_does_not_replay_or_trust_mismatched_readback(host, monkeypatch, fault):
     read = host.call("plugin_presets", **host.target)
     exchange = live9._exchange
@@ -204,6 +253,8 @@ def test_program_confirmation_does_not_replay_or_trust_mismatched_readback(host,
         if command == "get_plugin_presets":
             if fault == "name":
                 result["presets"][0][1] = "Unexpected"
+            elif fault == "selection":
+                result["selected"] = 0
             else:
                 result["edit_key"][1] = "different device"
         return result

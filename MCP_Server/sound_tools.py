@@ -50,21 +50,33 @@ def register(mcp, send, compact):
     @mcp.tool()
     async def plugin_presets(track_index: StrictInt, device_path: list[StrictInt], query: str = "",
                              track_type: TrackType = "track", offset: int = 0, limit: int = 12):
-        """List programs exposed to Live [index,name]. Follow next_offset. A single slot has no alternative."""
-        page = await send("get_plugin_presets", track_index=track_index, track_type=track_type,
-                          device_path=device_path, query=query, offset=offset, limit=limit)
+        """List Live programs [index,name]. First page adds selected_name if off-page. Follow next_offset."""
+        target = dict(track_index=track_index, track_type=track_type, device_path=device_path)
+        page = await send("get_plugin_presets", **target, query=query, offset=offset, limit=limit)
         # A blank placeholder is not a preset bank. Use the full count even
         # when a query or page limit reduces the number of visible results.
         if page["count"] < 2:
             page.pop("edit_key", None)
             page.update(switchable=False, reason="No alternate program exposed to Live. Check device parameters.")
+        elif offset == 0 and 0 <= page["selected"] < page["count"] and not any(
+                i == page["selected"] for i, _ in page["presets"]):
+            # Keep the starting program available for a round trip without
+            # widening a filtered search or repeatedly fetching it on later pages.
+            track_id, device_id, index = page["edit_key"]
+            current = await send("get_plugin_presets", **target, target_id=track_id,
+                                 device_id=device_id, offset=index, limit=1)
+            rows = current["presets"]
+            if (current["edit_key"] != page["edit_key"] or current["selected"] != page["selected"]
+                    or current["count"] != page["count"] or len(rows) != 1 or rows[0][0] != index):
+                raise ToolError("Program changed during search. Read plugin_presets again.")
+            page["selected_name"] = rows[0][1]
         return compact(**page)
 
     @mcp.tool()
     async def select_plugin_preset(track_index: StrictInt, device_path: list[StrictInt],
                                    edit_key: list[str | StrictInt], preset_index: StrictInt, preset_name: str,
                                    replace_patch: StrictBool = False, track_type: TrackType = "track"):
-        """Use plugin_presets edit_key, index and exact name. replace_patch needs permission. Verifies the new program."""
+        """Use edit_key, index and exact name from plugin_presets. replace_patch needs permission. Verified changes return a fresh edit_key."""
         if len(edit_key) != 3 or type(edit_key[2]) is not int:
             raise ToolError("Pass the edit_key from plugin_presets")
         if not replace_patch:
@@ -84,10 +96,11 @@ def register(mcp, send, compact):
         except ToolError as error:
             raise ToolError(f"Program readback failed. Inspect before retrying. {error}") from error
         if (result.get("changed") is not True or result.get("selected") != preset_index
+                or result.get("name") != preset_name or check.get("selected") != preset_index
                 or check.get("edit_key") != [*edit_key[:2], preset_index]
                 or check.get("presets") != [[preset_index, preset_name]]):
             raise ToolError("Program readback differs. Inspect plugin_presets before retrying.")
-        return compact(**result, verified=True)
+        return compact(**result, verified=True, edit_key=check["edit_key"])
 
     @mcp.tool()
     async def get_clip_automation(track_index: StrictInt, clip_index: StrictInt, device_path: list[StrictInt],

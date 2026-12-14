@@ -96,9 +96,15 @@ Keep the Set still during edits. A sequence of Live actions can finish partway. 
 
 1. Use `browse` with `path="plugins"` or `find_sound` with the plug-in folder and name. Live must already list the device. Refresh searches after rescanning. Use a fresh, muted test track and keep Hot-Swap off.
 2. Use `load_instrument_or_effect` with the exact URI or path. Confirm its device index with `list_devices`. Loading may open the plug-in's window according to Live's own preferences.
-3. Use `plugin_presets` for the programs that Live exposes. A single unnamed slot does not offer a different sound. With multiple programs, supply the returned edit key, exact program name and index to `select_plugin_preset`. Approve `replace_patch` only if it is safe to discard current patch edits. A change is confirmed by checking the same device, program index and name after loading.
+3. Use `plugin_presets` for the programs that Live exposes. A single slot has no alternative. Keep the starting index (`selected`) and its name. If the starting program falls outside the first page, look for `selected_name`. To switch, pass the returned `edit_key`, target index and exact name to `select_plugin_preset`. Approve `replace_patch` only if it is safe to discard patch edits. A verified switch returns a fresh key for the same device. Use that key with the starting index and name to return to the original program. Unsaved knob edits may be lost.
 4. Inspect `get_device_parameters` again after a change. If only **Device On** appears, only bypass is exposed. Use [Live’s Configure mode](https://help.ableton.com/hc/en-us/articles/209073089-Saving-plug-in-parameter-configurations) to expose controls the plug-in supports, then query again. The plug-in's private preset menu may differ from the programs Live reports.
 5. To test a knob on a Session MIDI clip, load an instrument followed by the effect on a fresh MIDI track. Preview `automate_section` using the effect’s path, parameter index and raw range. Confirm overwrites only for disposable curves. Check the resulting values with `get_clip_automation` or `verify_production`.
+
+Example prompt for a Set with the effect already available in Live’s browser
+
+> On a new muted test track with an eight-beat MIDI clip, load Simpler and UAD RealVerb-Pro. Remember the current factory program. Try Acoustic Guitar, check that the controls changed, then return to the starting program. Automate Wet/Dry Mix in four two-beat steps at 0.15, 0.30, 0.55 and 0.21. Read each midpoint back without starting playback.
+
+The [Live 9.7.7 test results](docs/live9-verification.md#uad-factory-programs-and-automation) cover five UAD effects. The fork uses your existing Live browser and does not include third-party plug-ins.
 
 ### Tool reference
 

@@ -96,11 +96,16 @@ async def exercise(port, home, marker):
         plugin = dict(track_index=1, device_path=[0])
         programs = await call("plugin_presets", **plugin, query="Düss", limit=1)
         assert programs["count"] == 3 and programs["presets"] == [[1, "Düsseldorf"]]
+        assert programs["selected_name"] == "Init"
         edit = dict(**plugin, edit_key=programs["edit_key"], preset_index=1,
                     preset_name="Düsseldorf", replace_patch=True)
         selected = await call("select_plugin_preset", **edit)
         assert selected["verified"] and selected["selected"] == 1
         assert "stale_target" in await call("select_plugin_preset", error=True, **edit)
+        restored = await call("select_plugin_preset", **plugin, edit_key=selected["edit_key"],
+                              preset_index=programs["selected"], preset_name=programs["selected_name"],
+                              replace_patch=True)
+        assert restored["verified"] and restored["edit_key"] == programs["edit_key"]
         lead = "Café 音"
         plan = await call("write_arrangement_section", clip_index=0, beats=4., parts=[
             dict(track_index=0, name="Drums", lanes={"38": "X..."}),
@@ -162,7 +167,7 @@ def main():
                     raise
             assert stub.returncode == 0
     print(f"PASS stdio -> TCP -> Python {version} (stub Live), two-track commit, guarded append, "
-          "stale key rejected, 7 notes verified, Unicode checkpoint and preset switch")
+          "stale key rejected, 7 notes verified, Unicode checkpoint and preset round trip")
 
 
 if __name__ == "__main__":
